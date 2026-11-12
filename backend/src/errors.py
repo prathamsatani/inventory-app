@@ -11,6 +11,7 @@ from http import HTTPStatus
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError
 from starlette.exceptions import HTTPException
 
 log = logging.getLogger("api.error")
@@ -37,6 +38,15 @@ async def _validation_error(
     return JSONResponse(_body("validation_error", "Invalid request.", fields), 422)
 
 
+async def _db_error(request: Request, exc: DBAPIError) -> JSONResponse:
+    # The cart immutability triggers raise SQLSTATE IA409 (design 6.10).
+    if getattr(exc.orig, "pgcode", None) == "IA409":
+        return JSONResponse(
+            _body("cart_closed", "This cart is no longer open for changes."), 409
+        )
+    return await _unhandled(request, exc)
+
+
 async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
     log.exception("unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse(_body("internal_error", "Something went wrong."), 500)
@@ -45,4 +55,5 @@ async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
 def install(app: FastAPI) -> None:
     app.add_exception_handler(HTTPException, _http_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(DBAPIError, _db_error)
     app.add_exception_handler(Exception, _unhandled)
