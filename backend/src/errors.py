@@ -1,0 +1,48 @@
+"""One JSON error shape for every response (SRS 5.2):
+{"error": {"code": ..., "message": ..., "fields": ...}}
+
+Routes keep raising HTTPException. For a specific code, pass a dict detail:
+    raise HTTPException(status.HTTP_409_CONFLICT, {"code": "cart_closed", "message": "..."})
+"""
+
+import logging
+from http import HTTPStatus
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
+
+log = logging.getLogger("api.error")
+
+
+def _body(code: str, message: str, fields: dict | None = None) -> dict:
+    return {"error": {"code": code, "message": message, "fields": fields}}
+
+
+async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    if isinstance(exc.detail, dict):
+        code, message = exc.detail["code"], exc.detail["message"]
+    else:
+        code = HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
+        message = str(exc.detail)
+    return JSONResponse(_body(code, message), exc.status_code, headers=exc.headers)
+
+
+async def _validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    # loc is ("body" | "query" | "path", field, ...); drop the source prefix.
+    fields = {".".join(map(str, e["loc"][1:])): e["msg"] for e in exc.errors()}
+    return JSONResponse(_body("validation_error", "Invalid request.", fields), 422)
+
+
+async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+    log.exception("unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(_body("internal_error", "Something went wrong."), 500)
+
+
+def install(app: FastAPI) -> None:
+    app.add_exception_handler(HTTPException, _http_error)
+    app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(Exception, _unhandled)

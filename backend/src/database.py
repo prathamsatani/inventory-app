@@ -1,11 +1,19 @@
-from sqlalchemy import create_engine
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import DateTime, Numeric, create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# 1. Define the Declarative Base
-class Base(DeclarativeBase):
-    pass
+from src.config import settings
 
-# 2. Setup your database engine and session (standard boilerplate)
-DATABASE_URL = "postgresql+psycopg2://postgres:postgres@localhost:5432/inventory-app"
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+class Base(DeclarativeBase):
+    # All timestamps are timestamptz; all money is numeric(10,2) (SRS 2.5, design G4).
+    type_annotation_map = {  # noqa: RUF012 - read once by SQLAlchemy
+        datetime: DateTime(timezone=True),
+        Decimal: Numeric(10, 2),
+    }
+
+
+engine = create_engine(settings.database_url, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False)

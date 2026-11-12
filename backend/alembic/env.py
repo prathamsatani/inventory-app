@@ -1,7 +1,6 @@
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
+from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 
@@ -14,13 +13,16 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# add your model's MetaData object here
-from src.database import Base  # Import the Base from your database module
-from src.carts.models import Cart
-from src.products.models import Product, Vendor
-from src.auth.models import User, Role, Permission, RolePermissionAssociation, UserPermissionOverride
-from src.orders.models import OrderHistory
+# Every model module must be imported so autogenerate sees its tables.
+import src.auth.models
+import src.carts.models
+import src.products.models  # noqa: F401
+from src.config import settings
+from src.database import Base
 
+config.set_main_option(
+    "sqlalchemy.url", settings.migration_database_url.replace("%", "%%")
+)
 target_metadata = Base.metadata
 
 # other values from the config, defined by the needs of env.py,
@@ -67,9 +69,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
-        )
+        context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
             context.run_migrations()

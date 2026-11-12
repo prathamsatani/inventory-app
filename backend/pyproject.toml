@@ -6,11 +6,18 @@ readme = "README.md"
 authors = [
     { name = "Pratham Satani", email = "iamprathamsatani2002@gmail.com" }
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.16.5",
-    "beanie>=2.0.1",
     "fastapi[standard]>=0.128.8",
-    "firebase-admin>=7.5.0",
     "psycopg2-binary>=2.9.12",
+    "pwdlib[argon2]>=0.2.1",
+    "pyjwt>=2.10.1",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI's dependency-injection idiom, not a mutable default.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header"]
