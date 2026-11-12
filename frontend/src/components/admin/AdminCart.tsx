@@ -1,8 +1,8 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
-import { ApiError, api, useApi } from "@/lib/api/client";
-import type { CartItem, CartView, ItemRequest } from "@/lib/api/types";
+import { ApiError, api, useCurrentCart } from "@/lib/api/client";
+import type { CartItem, ItemRequest } from "@/lib/api/types";
 import { formatDate, formatMoney } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { useSubmit } from "@/lib/useSubmit";
@@ -53,21 +53,16 @@ function CreateCart({ onCreated }: { onCreated: () => Promise<unknown> }) {
 export function AdminCart() {
   const { can } = useSession();
   const toast = useToast();
-  const { data: cart, error, isLoading, mutate } = useApi<CartView>("/carts/current", {
-    refreshInterval: 5000,
-    shouldRetryOnError: false,
-  });
+  const { data: cart, error, isLoading, mutate } = useCurrentCart();
   const [removing, setRemoving] = useState<CartItem | null>(null);
   const [resolving, setResolving] = useState<ItemRequest | null>(null);
   const [rejecting, setRejecting] = useState<ItemRequest | null>(null);
   const [checkout, setCheckout] = useState(false);
   const [cancelling, setCancelling] = useState(false);
 
-  const noCart = error instanceof ApiError && error.status === 404;
-  if (isLoading && !cart) return <Spinner />;
-  if (noCart && !cart) return can("cart:create") ? <CreateCart onCreated={() => mutate()} /> : <EmptyState title="There is no open cart" />;
+  if (isLoading && cart === undefined) return <Spinner />;
   if (error && !cart) return <ErrorState error={error} onRetry={() => mutate()} />;
-  if (!cart) return <CreateCart onCreated={() => mutate()} />;
+  if (!cart) return can("cart:create") ? <CreateCart onCreated={() => mutate()} /> : <EmptyState title="There is no open cart" />;
 
   const pending = cart.pending_requests;
   const actions = (i: CartItem) =>
@@ -180,7 +175,8 @@ export function AdminCart() {
         confirmLabel="Remove"
         onClose={() => setRemoving(null)}
         onConfirm={async () => {
-          await api.del(`/carts/${cart.id}/items/${removing!.id}`);
+          if (!removing) return; // no `!`: the React Compiler would read .id during render
+          await api.del(`/carts/${cart.id}/items/${removing.id}`);
           await mutate();
         }}
       />

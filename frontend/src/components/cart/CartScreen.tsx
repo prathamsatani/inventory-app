@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
-import { ApiError, api, useApi } from "@/lib/api/client";
+import { ApiError, api, useCurrentCart } from "@/lib/api/client";
 import type { CartItem, CartView, ItemRequest } from "@/lib/api/types";
 import { formatDate, formatMoney } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -14,11 +14,7 @@ import { VendorGroup } from "./VendorGroup";
 export function CartScreen({ initial }: { initial: CartView | null }) {
   const { me, can } = useSession();
   const toast = useToast();
-  const { data: cart, error, isLoading, mutate } = useApi<CartView>("/carts/current", {
-    fallbackData: initial ?? undefined,
-    refreshInterval: 5000,
-    shouldRetryOnError: false,
-  });
+  const { data: cart, error, isLoading, mutate } = useCurrentCart({ fallbackData: initial });
   const [mineOnly, setMineOnly] = useState(false);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<CartItem | null>(null);
@@ -32,10 +28,9 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
     return mutate();
   }
 
-  if (error && !(error instanceof ApiError && error.status === 404 && error.code === "no_open_cart") && !cart)
-    return <ErrorState error={error} onRetry={() => mutate()} />;
-  if (isLoading && !cart) return <Spinner />;
-  if (!cart || (error instanceof ApiError && error.status === 404))
+  if (error && !cart) return <ErrorState error={error} onRetry={() => mutate()} />;
+  if (isLoading && cart === undefined) return <Spinner />;
+  if (!cart)
     return (
       <EmptyState title="There is no open cart right now">
         {can("cart:create") ? (
@@ -202,8 +197,9 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
         confirmLabel="Remove"
         onClose={() => setRemoving(null)}
         onConfirm={async () => {
+          if (!removing) return;
           try {
-            await api.del(`/carts/${cart.id}/items/${removing!.id}`);
+            await api.del(`/carts/${cart.id}/items/${removing.id}`);
             await mutate();
           } catch (e) {
             await fail(e);
@@ -217,8 +213,9 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
         confirmLabel="Withdraw"
         onClose={() => setWithdrawing(null)}
         onConfirm={async () => {
+          if (!withdrawing) return;
           try {
-            await api.del(`/carts/${cart.id}/requests/${withdrawing!.id}`);
+            await api.del(`/carts/${cart.id}/requests/${withdrawing.id}`);
             await mutate();
           } catch (e) {
             await fail(e);
