@@ -7,8 +7,15 @@ from fastapi import FastAPI, Request
 from sqlalchemy import text
 
 from src import errors
+from src.analytics.router import router as analytics_router
+from src.audit.router import router as audit_router
+from src.auth.router import router as auth_router
+from src.carts.router import router as carts_router
 from src.config import settings
 from src.database import engine
+from src.notifications.router import router as notifications_router
+from src.products.router import router as products_router
+from src.users.router import router as users_router
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 access_log = logging.getLogger("api.access")
@@ -20,12 +27,21 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 errors.install(app)
-# Module routers mount here under /api/v1 as they are built (M1+).
+for r in (
+    auth_router,
+    users_router,
+    products_router,
+    carts_router,
+    notifications_router,
+    analytics_router,
+    audit_router,
+):
+    app.include_router(r, prefix="/api/v1")
 
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    request_id = uuid.uuid4().hex
+    request_id = request.state.request_id = uuid.uuid4().hex
     start = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id

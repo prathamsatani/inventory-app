@@ -14,8 +14,10 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Every model module must be imported so autogenerate sees its tables.
+import src.audit.models
 import src.auth.models
 import src.carts.models
+import src.notifications.models
 import src.products.models  # noqa: F401
 from src.config import settings
 from src.database import Base
