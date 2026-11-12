@@ -11,7 +11,9 @@ def effective_permissions(user: User) -> set[str]:
 
     role = user.role
     seen: set[int] = set()
-    while role and role.id not in seen:  # ponytail: cycle guard; roles form a tree, but a bad edit could loop
+    while (
+        role and role.id not in seen
+    ):  # ponytail: cycle guard; roles form a tree, but a bad edit could loop
         seen.add(role.id)
         perms |= {p.name for p in role.permissions}
         role = role.parent

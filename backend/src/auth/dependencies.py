@@ -1,5 +1,4 @@
-import os
-from typing import Generator
+from collections.abc import Generator
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -8,9 +7,10 @@ from sqlalchemy.orm import Session
 
 from src.auth.models import User
 from src.auth.permissions import has_permission
+from src.config import settings
 from src.database import SessionLocal
 
-JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+JWT_SECRET = settings.jwt_secret
 JWT_ALGORITHM = "HS256"
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
@@ -50,6 +50,7 @@ def require(permission: str):
 
     Usage: @router.delete(..., dependencies=[Depends(require("item:delete"))])
     """
+
     def dep(user: User = Depends(current_user)) -> User:
         if not has_permission(user, permission):
             raise HTTPException(

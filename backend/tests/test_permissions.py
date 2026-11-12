@@ -1,4 +1,5 @@
 """Runnable self-check for the RBAC resolver. `python -m pytest` or run directly."""
+
 from types import SimpleNamespace
 
 from src.auth.permissions import effective_permissions
