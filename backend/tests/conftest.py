@@ -61,7 +61,8 @@ def db(_test_db):
 @pytest.fixture
 def client(db):
     app.dependency_overrides[get_db] = lambda: db
-    yield TestClient(app)
+    # Real IP: audit_log.ip is INET, and the default host "testclient" is not.
+    yield TestClient(app, client=("127.0.0.1", 50000))
     app.dependency_overrides.clear()
 
 

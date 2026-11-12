@@ -1,0 +1,170 @@
+"""Vendors, products, CSV import (FR-CAT-*)."""
+
+from sqlalchemy import select
+from test_carts import API, audits, product, vendor
+
+from src.auth.models import Permission, UserPermissionOverride
+from src.products.models import Product
+
+
+def test_general_user_reads_but_cannot_manage(client, db, make_user, as_user):
+    p = product(db, name="Readable widget")
+    as_user(make_user())
+    r = client.get(f"{API}/products", params={"q": "readable widget"})
+    assert r.status_code == 200
+    assert [i["id"] for i in r.json()["items"]] == [p.id]
+    assert client.get(f"{API}/vendors").status_code == 200
+    assert client.post(f"{API}/vendors", json={"name": "X"}).status_code == 403
+    body = {"vendor_id": p.vendor_id, "name": "Y", "price": "1.00"}
+    assert client.post(f"{API}/products", json=body).status_code == 403
+    assert (
+        client.patch(f"{API}/products/{p.id}", json={"price": "2"}).status_code == 403
+    )
+
+
+def test_admin_creates_vendor_and_product(client, db, make_user, as_user):
+    admin = as_user(make_user("Admin"))
+    r = client.post(
+        f"{API}/vendors", json={"name": "Globex Cat", "website": "https://g.example"}
+    )
+    assert r.status_code == 201
+    v = r.json()
+    assert v["is_active"] is True and v["contact_email"] is None
+    r = client.post(
+        f"{API}/products",
+        json={
+            "vendor_id": v["id"],
+            "name": "Stapler",
+            "price": "12.5",
+            "weight": "0.4",
+        },
+    )
+    assert r.status_code == 201
+    assert r.json() | {"id": 0} == {
+        "id": 0,
+        "name": "Stapler",
+        "price": "12.50",
+        "weight": "0.400",
+        "url": None,
+        "sku": None,
+        "is_active": True,
+        "vendor": {"id": v["id"], "name": "Globex Cat"},
+    }
+    (row,) = audits(db, "catalog.product_created", r.json()["id"])
+    assert row.actor_id == admin.id and row.after["price"] == "12.50"
+    assert audits(db, "catalog.vendor_created", v["id"])
+
+
+def test_names_are_unique_case_insensitively(client, db, make_user, as_user):
+    v = vendor(db, name="Unique Vendor")
+    product(db, name="Unique Thing", v=v)
+    as_user(make_user("Admin"))
+    r = client.post(f"{API}/vendors", json={"name": "unique VENDOR"})
+    assert r.status_code == 409
+    body = {"vendor_id": v.id, "name": "UNIQUE thing", "price": "1"}
+    assert client.post(f"{API}/products", json=body).status_code == 409
+    other = vendor(db)  # same product name under another vendor is fine
+    assert (
+        client.post(f"{API}/products", json=body | {"vendor_id": other.id}).status_code
+        == 201
+    )
+
+
+def test_filters_and_inactive_hidden_by_default(client, db, make_user, as_user):
+    v = vendor(db)
+    live = product(db, name="Filter live", v=v)
+    dead = product(db, name="Filter dead", v=v, is_active=False)
+    product(db, name="Filter elsewhere")
+    as_user(make_user())
+    r = client.get(f"{API}/products", params={"vendor_id": v.id})
+    assert [i["id"] for i in r.json()["items"]] == [live.id]
+    r = client.get(
+        f"{API}/products", params={"vendor_id": v.id, "include_inactive": True}
+    )
+    assert {i["id"] for i in r.json()["items"]} == {live.id, dead.id}
+    r = client.get(f"{API}/products", params={"q": "filter", "limit": 1})
+    assert len(r.json()["items"]) == 1 and r.json()["total"] >= 2
+    pct = product(db, name="100% cotton swab", v=v)
+    r = client.get(f"{API}/products", params={"q": "0% cot", "vendor_id": v.id})
+    assert [i["id"] for i in r.json()["items"]] == [
+        pct.id
+    ]  # % is literal, not a wildcard
+    r = client.get(f"{API}/products", params={"q": "1%n", "vendor_id": v.id})
+    assert r.json()["items"] == []
+
+
+def test_patch_product_and_vendor(client, db, make_user, as_user):
+    p = product(db, price="1.00")
+    as_user(make_user("Admin"))
+    r = client.patch(
+        f"{API}/products/{p.id}", json={"price": "2.25", "is_active": False}
+    )
+    assert (
+        r.status_code == 200
+        and r.json()["price"] == "2.25"
+        and not r.json()["is_active"]
+    )
+    (row,) = audits(db, "catalog.product_updated", p.id)
+    assert row.before["price"] == "1.00" and row.after["price"] == "2.25"
+    assert (
+        client.patch(f"{API}/products/{p.id}", json={"name": None}).status_code == 422
+    )
+    r = client.patch(f"{API}/vendors/{p.vendor_id}", json={"is_active": False})
+    assert r.status_code == 200 and r.json()["is_active"] is False
+    assert (
+        client.patch(f"{API}/products/999999", json={"price": "1"}).status_code == 404
+    )
+
+
+def test_request_resolver_without_catalog_manage_can_create_only(
+    client, db, make_user, as_user
+):
+    user = make_user()
+    perm = db.scalar(select(Permission).where(Permission.name == "request:resolve"))
+    db.add(UserPermissionOverride(user_id=user.id, permission_id=perm.id, allow=True))
+    db.flush()
+    db.refresh(user)
+    as_user(user)
+    r = client.post(f"{API}/vendors", json={"name": "Resolver Vendor"})
+    assert r.status_code == 201
+    assert (
+        client.patch(f"{API}/vendors/{r.json()['id']}", json={"notes": "x"}).status_code
+        == 403
+    )
+
+
+def _import(client, text):
+    return client.post(
+        f"{API}/products/import", files={"file": ("p.csv", text, "text/csv")}
+    )
+
+
+def test_csv_import_creates_updates_and_reports_errors(client, db, make_user, as_user):
+    v = vendor(db, name="Import Existing")
+    existing = product(db, name="Pens", price="1.00", v=v, sku="KEEP")
+    as_user(make_user("Admin"))
+    csv_text = (
+        "name,vendor,price,weight,url,sku\n"
+        "pens,import existing,1.50,,,\n"  # update by (vendor, lower(name)); blanks keep
+        "Folder,Import Brand New,0.99,0.1,https://f.example,F1\n"  # new vendor
+        ",Import Existing,1.00,,,\n"  # no name
+        "Clip,Import Existing,abc,,,\n"  # bad price
+    )
+    r = _import(client, csv_text)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["created"] == 1 and body["updated"] == 1
+    assert [e["row"] for e in body["errors"]] == [4, 5]
+    assert body["errors"][1]["message"].startswith("price")
+    db.refresh(existing)
+    assert str(existing.price) == "1.50" and existing.sku == "KEEP"
+    folder = db.scalar(select(Product).where(Product.name == "Folder"))
+    assert folder is not None and folder.sku == "F1"
+    assert audits(db, "catalog.import")
+
+
+def test_csv_import_rejects_bad_header_and_needs_manage(client, make_user, as_user):
+    as_user(make_user("Admin"))
+    assert _import(client, "title,cost\nx,1\n").status_code == 422
+    as_user(make_user())
+    assert _import(client, "name,vendor,price\nx,y,1\n").status_code == 403
