@@ -1,0 +1,115 @@
+"use client";
+import { useEffect, useState } from "react";
+import { api, qs, useApi } from "@/lib/api/client";
+import type { Page, Product } from "@/lib/api/types";
+import { formatMoney } from "@/lib/format";
+import { useSubmit } from "@/lib/useSubmit";
+import { Button, Dialog, EmptyState, ErrorState, FormError, Input, Spinner, Tabs } from "@/components/ui";
+import { RequestForm } from "./RequestForm";
+
+function CatalogTab({ cartId, onDone }: { cartId: number; onDone: () => Promise<void> }) {
+  const [q, setQ] = useState("");
+  const [debounced, setDebounced] = useState("");
+  const [picked, setPicked] = useState<Product | null>(null);
+  const { busy, error, fields, run } = useSubmit();
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(q.trim()), 300);
+    return () => clearTimeout(t);
+  }, [q]);
+  const { data, error: loadError, isLoading, mutate } = useApi<Page<Product>>(`/products${qs({ q: debounced, limit: 20 })}`);
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!picked) return;
+        const quantity = Number(new FormData(e.currentTarget).get("quantity"));
+        await run(async () => {
+          await api.post(`/carts/${cartId}/items`, { product_id: picked.id, quantity });
+          await onDone();
+        });
+      }}
+    >
+      <FormError message={error} />
+      <Input label="Search products" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Name or SKU" />
+      <div aria-live="polite" className="max-h-60 overflow-y-auto rounded-md border border-border">
+        {isLoading ? (
+          <Spinner />
+        ) : loadError ? (
+          <ErrorState error={loadError} onRetry={() => mutate()} />
+        ) : !data?.items.length ? (
+          <EmptyState title="No matching products">Try another search, or request a new item.</EmptyState>
+        ) : (
+          <ul className="divide-y divide-border">
+            {data.items.map((p) => (
+              <li key={p.id}>
+                <label className="flex cursor-pointer items-center gap-3 p-2 text-sm has-[:checked]:bg-primary/10">
+                  <input type="radio" name="product" checked={picked?.id === p.id} onChange={() => setPicked(p)} />
+                  <span className="flex-1">
+                    {p.name}
+                    <span className="block text-xs text-muted">{p.vendor.name}</span>
+                  </span>
+                  <span>{formatMoney(p.price)}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      <Input label="Quantity" name="quantity" type="number" min={1} step={1} defaultValue={1} required error={fields.quantity ?? fields.product_id} />
+      <div className="flex justify-end">
+        <Button type="submit" disabled={busy || !picked}>
+          {busy ? "Adding…" : picked ? `Add ${picked.name}` : "Select a product"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/** Add from catalog or submit a new item request. onDone refreshes the cart; errors bubble to the form. */
+export function AddItemDialog({
+  open,
+  cartId,
+  onClose,
+  onChanged,
+}: {
+  open: boolean;
+  cartId: number;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<"catalog" | "request">("catalog");
+  const done = async () => {
+    await onChanged();
+    onClose();
+  };
+  return (
+    <Dialog open={open} onClose={onClose} title="Add an item" wide>
+      <Tabs
+        id="add"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { value: "catalog", label: "From catalog" },
+          { value: "request", label: "Request an item" },
+        ]}
+      />
+      <div id="add-panel" role="tabpanel" aria-labelledby={`add-tab-${tab}`} className="pt-4">
+        {tab === "catalog" ? (
+          <CatalogTab cartId={cartId} onDone={done} />
+        ) : (
+          <>
+            <p className="mb-3 text-sm text-muted">Can’t find it? Describe what you need. An admin will match it to a product.</p>
+            <RequestForm
+              submitLabel="Submit request"
+              onSubmit={async (body) => {
+                await api.post(`/carts/${cartId}/requests`, body);
+                await done();
+              }}
+            />
+          </>
+        )}
+      </div>
+    </Dialog>
+  );
+}

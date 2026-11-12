@@ -1,19 +1,15 @@
+import time
 from collections.abc import Generator
 
 import jwt
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from src.auth import security
 from src.auth.models import User
 from src.auth.permissions import has_permission
 from src.config import settings
 from src.database import SessionLocal
-
-JWT_SECRET = settings.jwt_secret
-JWT_ALGORITHM = "HS256"
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -24,24 +20,41 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def current_user(
-    token: str = Depends(oauth2_scheme),
-    db: Session = Depends(get_db),
-) -> User:
+def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    """Session from the `session` cookie or `Authorization: Bearer` (design 6.3).
+
+    Rejects expired tokens, revoked ones (ver != token_version) and inactive users.
+    Re-issues the cookie when < 30 min remain, until auth_time is SESSION_MAX_DAYS old.
+    """
     creds_error = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
+        status.HTTP_401_UNAUTHORIZED,
+        "Not signed in or session expired.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    token = request.cookies.get(security.COOKIE)
+    auth = request.headers.get("Authorization", "")
+    if not token and auth[:7].lower() == "bearer ":
+        token = auth[7:]
+    if not token:
+        raise creds_error
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id = int(payload["sub"])
-    except (jwt.InvalidTokenError, KeyError, ValueError):
+        claims = security.decode(token)
+        user = db.get(User, int(claims["sub"]))
+    except (jwt.InvalidTokenError, ValueError):
+        raise creds_error from None
+    if user is None or not user.is_active or claims["ver"] != user.token_version:
         raise creds_error
 
-    user = db.get(User, user_id)
-    if user is None:
-        raise creds_error
+    request.state.user_id = user.id  # for the access log
+    now = int(time.time())
+    auth_time = claims.get("auth_time", claims["iat"])
+    if (
+        claims["exp"] - now < security.RENEW_BELOW_SECONDS
+        and now - auth_time < settings.session_max_days * 86400
+    ):
+        # Applied to the final response by main.request_context, so renewal also
+        # survives routes that return their own Response (304s, CSV downloads).
+        request.state.renewed_token = security.session_token(user, auth_time)
     return user
 
 

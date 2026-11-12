@@ -11,6 +11,14 @@ class Settings:
     database_url: str
     migration_database_url: str
     jwt_secret: str
+    access_token_minutes: int
+    session_max_days: int
+    frontend_url: str
+    smtp_host: str | None
+    smtp_port: int
+    smtp_user: str | None
+    smtp_password: str | None
+    mail_from: str | None
 
     @property
     def is_prod(self) -> bool:
@@ -30,7 +38,15 @@ def load(env=os.environ) -> Settings:
         app_env=app_env,
         database_url=database_url,
         migration_database_url=env.get("MIGRATION_DATABASE_URL", database_url),
-        jwt_secret=env.get("JWT_SECRET", "dev-secret-change-me"),
+        jwt_secret=env.get("JWT_SECRET", "dev-only-secret-change-me-in-production"),
+        access_token_minutes=int(env.get("ACCESS_TOKEN_MINUTES", 60)),
+        session_max_days=int(env.get("SESSION_MAX_DAYS", 7)),
+        frontend_url=env.get("FRONTEND_URL", "http://localhost:3000").rstrip("/"),
+        smtp_host=env.get("SMTP_HOST") or None,
+        smtp_port=int(env.get("SMTP_PORT", 587)),
+        smtp_user=env.get("SMTP_USER") or None,
+        smtp_password=env.get("SMTP_PASSWORD") or None,
+        mail_from=env.get("MAIL_FROM") or None,
     )
 
 

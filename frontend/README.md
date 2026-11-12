@@ -1,36 +1,48 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Shared Cart frontend
 
-## Getting Started
+Next.js 16 (App Router), React 19, TypeScript, Tailwind 4, SWR. Read `AGENTS.md` first: this Next.js version differs from older docs (see `node_modules/next/dist/docs/`).
 
-First, run the development server:
+## Run
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+```
+npm install
+npm run dev          # http://localhost:3000
+npx tsc --noEmit && npm run lint && npm run build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Env: `API_ORIGIN` (default `http://localhost:8000`) - the backend; `/api/*` is rewritten to it (`next.config.ts`), so the browser is same-origin and the HttpOnly `session` cookie just works. No frontend test runner is installed.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Layout
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```
+src/proxy.ts              optimistic redirect to /login?next= when no session cookie
+src/app/(auth)/           login, register, forgot-password, reset-password (centred card)
+src/app/(app)/            authenticated shell: layout fetches /users/me (real auth check), header, error/loading
+  page.tsx                open cart       history/ ...        notifications/   profile/
+  admin/, superadmin/     (admin pages: built on this foundation)
+src/lib/api/types.ts      hand-written from backend/API.md
+src/lib/api/client.ts     browser client (see below)
+src/lib/api/server.ts     server-only: serverGet(path), getMe() (cached per request)
+src/lib/session.tsx       SessionProvider / useSession
+src/lib/format.ts         formatMoney / formatDate / formatDateTime
+src/lib/useSubmit.ts      form submit state (busy, error, fields)
+src/components/ui/        primitives (import from "@/components/ui")
+src/components/cart|history|notifications|AppHeader   feature components (VendorGroup is reusable)
+```
 
-## Learn More
+## Data conventions
 
-To learn more about Next.js, take a look at the following resources:
+- Server Components fetch initial data with `serverGet<T>(path)` -> `{status, data}` (cookie forwarded) and pass it to a Client Component as `fallbackData`.
+- Client Components use `useApi<T>(key, swrConfig?)` (key is relative to `/api/v1`, null skips) and mutate with `api.post/patch/put/del` then `mutate()`. 401 anywhere redirects to `/login?next=` (except `/auth/*`).
+- Errors are `ApiError {status, code, message, fields}`. Money stays a string; display with `formatMoney`, never do float math. `can_edit` comes from the API.
+- `const { me, can } = useSession(); can("order:export")` hides controls; the API still enforces.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Primitives (`@/components/ui`)
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Button(variant primary|secondary|danger|ghost) - Input/Select/Textarea({label,error,hint}) + `FormError`, `fieldErrors(e)` - Dialog({open,onClose,title,wide}) - ConfirmDialog({open,title,message,confirmLabel,onConfirm,onClose}) - EmptyState/ErrorState({error,onRetry})/Spinner/Skeleton - Tabs({id,tabs,value,onChange}) - ToastProvider/`useToast()(text, isError?)` - Table/Th/Td.
 
-## Deploy on Vercel
+Form pattern: `const {busy,error,fields,run} = useSubmit(); onSubmit: run(() => api.post(...))`, then `<Input error={fields.name} />` and `<FormError message={error}/>`.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Conventions
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Mobile-first (360px); tables collapse to cards below 640px; semantic HTML, labelled inputs, `aria-live` for updates; every data view has loading/error/empty states; light/dark via CSS tokens in `globals.css`; use `.no-print` to hide things when printing.
