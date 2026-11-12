@@ -18,7 +18,7 @@ if config.config_file_name is not None:
 from src.database import Base  # Import the Base from your database module
 from src.carts.models import Cart
 from src.products.models import Product, Vendor
-from src.users.models import User
+from src.auth.models import User, Role, Permission, RolePermissionAssociation, UserPermissionOverride
 from src.orders.models import OrderHistory
 
 target_metadata = Base.metadata
