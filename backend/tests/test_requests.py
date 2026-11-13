@@ -195,3 +195,56 @@ def test_reject_deletes_audits_and_notifies(client, db, make_user, as_user):
     (n,) = notes(db, requester.id, "request.rejected")
     assert "Not stocked" in n.message
     assert client.post(url, json={"reason": "again"}).status_code == 404
+
+
+def test_request_url_must_be_http_and_text_is_bounded(client, make_user, as_user):
+    cart_id = new_cart(client, as_user, make_user("Admin"))
+    as_user(make_user())
+    r = _request(client, cart_id, req_url="javascript:alert(1)")
+    assert r.status_code == 422 and "req_url" in r.json()["error"]["fields"]
+    assert _request(client, cart_id, req_url="HTTP://ok.example").status_code == 201
+    assert _request(client, cart_id, req_notes="x" * 2001).status_code == 422
+    assert _request(client, cart_id, req_description="x" * 2001).status_code == 422
+    req_id = _request(client, cart_id).json()["id"]
+    url = f"{API}/carts/{cart_id}/requests/{req_id}"
+    assert client.patch(url, json={"req_url": "data:text/html,x"}).status_code == 422
+
+
+def test_resolve_rejects_product_of_inactive_vendor(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    p = product(db, v=vendor(db, is_active=False))
+    as_user(make_user())
+    req_id = _request(client, cart_id).json()["id"]
+    as_user(admin)
+    r = client.post(
+        f"{API}/carts/{cart_id}/requests/{req_id}/resolve", json={"product_id": p.id}
+    )
+    assert r.status_code == 422 and r.json()["error"]["code"] == "product_inactive"
+
+
+def test_resolve_merges_when_requester_adds_same_product_concurrently(
+    client, db, make_user, as_user, monkeypatch
+):
+    from src.carts import service
+
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    p = product(db)
+    as_user(make_user())
+    line_id = add(client, cart_id, p.id, 2).json()["id"]
+    req_id = _request(client, cart_id).json()["id"]
+    # The first lookup misses the line, as if it were inserted just after it ran.
+    real, calls = service.requester_line, []
+    monkeypatch.setattr(
+        service,
+        "requester_line",
+        lambda *a: calls.append(1) or (real(*a) if len(calls) > 1 else None),
+    )
+    as_user(admin)
+    r = client.post(
+        f"{API}/carts/{cart_id}/requests/{req_id}/resolve", json={"product_id": p.id}
+    )
+    assert r.status_code == 200
+    assert r.json()["id"] == line_id and r.json()["quantity"] == 6
+    assert db.get(CartItem, req_id) is None

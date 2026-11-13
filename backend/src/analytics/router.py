@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from src.analytics import queries
 from src.auth.dependencies import get_db, require
-from src.schemas import UserRef
+from src.schemas import UserRef, csv_cell
 
 router = APIRouter(
     prefix="/analytics",
@@ -94,7 +94,10 @@ def _csv(name: str, rows: list[dict]) -> Response:
     if rows:
         writer = csv.DictWriter(buf, fieldnames=list(rows[0]))
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(
+            {k: csv_cell(v) if isinstance(v, str) else v for k, v in r.items()}
+            for r in rows
+        )
     return Response(
         buf.getvalue(),
         media_type="text/csv",

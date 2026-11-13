@@ -29,7 +29,21 @@ Weight = Annotated[
     Field(ge=0, max_digits=10, decimal_places=3),
     AfterValidator(lambda d: d.quantize(Decimal("0.001"))),
 ]
-Url = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2048)]
+
+
+def _http_url(v: str) -> str:
+    # Rendered as <a href> in the UI: only web links, never javascript: etc.
+    if not v.lower().startswith(("http://", "https://")):
+        raise ValueError("must be an http:// or https:// URL")
+    return v
+
+
+Url = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, max_length=2048),
+    AfterValidator(_http_url),
+]
+Notes = Annotated[str, StringConstraints(max_length=2000)]
 Sku = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 
 
@@ -51,7 +65,7 @@ class VendorIn(BaseModel):
     contact_email: EmailStr | None = Field(None, max_length=254)
     phone: Annotated[str, StringConstraints(max_length=20)] | None = None
     website: Url | None = None
-    notes: str | None = None
+    notes: Notes | None = None
 
 
 class VendorPatch(PatchModel):
@@ -60,7 +74,7 @@ class VendorPatch(PatchModel):
     contact_email: EmailStr | None = Field(None, max_length=254)
     phone: Annotated[str, StringConstraints(max_length=20)] | None = None
     website: Url | None = None
-    notes: str | None = None
+    notes: Notes | None = None
     is_active: bool | None = None
 
 

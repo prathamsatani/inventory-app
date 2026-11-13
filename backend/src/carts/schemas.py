@@ -7,8 +7,10 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from src.carts.models import CartStatus
 from src.products.schemas import (
     Money,
+    Notes,
     PatchModel,
     ProductFields,
+    Url,
     VendorIn,
     VendorRef,
     text_field,
@@ -40,12 +42,12 @@ class ItemPatch(BaseModel):
 
 
 class RequestFields(BaseModel):
-    req_description: str | None = None
+    req_description: Notes | None = None
     req_brand: _opt(100) = None
-    req_url: _opt(2048) = None
+    req_url: Url | None = None
     req_preferred_vendor: _opt(100) = None
     req_estimated_price: Money | None = None
-    req_notes: str | None = None
+    req_notes: Notes | None = None
 
 
 class RequestIn(RequestFields):
@@ -88,7 +90,7 @@ class Reject(BaseModel):
 class VendorNoteIn(BaseModel):
     vendor_id: int
     vendor_order_ref: _opt(100) = None
-    note: str | None = None
+    note: Notes | None = None
 
 
 # --- outputs -------------------------------------------------------------------------

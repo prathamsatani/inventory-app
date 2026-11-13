@@ -14,6 +14,7 @@ from fastapi import (
     Response,
 )
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.audit import service as audit
@@ -79,7 +80,13 @@ def register(body: Register, response: Response, db: Session = Depends(get_db)):
         hashed_password=security.hash_password(body.password),
         role=db.scalar(select(Role).where(Role.name == "General User")),
     )
-    db.add(user)
+    try:
+        with db.begin_nested():  # the pre-check races with uq_users_email_lower
+            db.add(user)
+    except IntegrityError:
+        raise HTTPException(
+            409, {"code": "email_taken", "message": "That email is already registered."}
+        ) from None
     db.commit()
     security.set_session_cookie(response, user)
     return me(user)

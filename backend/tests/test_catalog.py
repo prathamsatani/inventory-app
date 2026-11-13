@@ -168,3 +168,54 @@ def test_csv_import_rejects_bad_header_and_needs_manage(client, make_user, as_us
     assert _import(client, "title,cost\nx,1\n").status_code == 422
     as_user(make_user())
     assert _import(client, "name,vendor,price\nx,y,1\n").status_code == 403
+
+
+def test_urls_must_be_http(client, db, make_user, as_user):
+    v = vendor(db)
+    as_user(make_user("Admin"))
+    bad = {"vendor_id": v.id, "name": "Bad URL", "price": "1", "url": "javascript:x"}
+    r = client.post(f"{API}/products", json=bad)
+    assert r.status_code == 422 and "url" in r.json()["error"]["fields"]
+    ok = bad | {"url": "https://shop.example/p"}
+    assert client.post(f"{API}/products", json=ok).status_code == 201
+    r = client.post(f"{API}/vendors", json={"name": "Bad Site", "website": "ftp://x"})
+    assert r.status_code == 422 and "website" in r.json()["error"]["fields"]
+    r = client.patch(f"{API}/vendors/{v.id}", json={"website": "javascript:x"})
+    assert r.status_code == 422
+    r = client.patch(f"{API}/vendors/{v.id}", json={"notes": "x" * 2001})
+    assert r.status_code == 422
+
+
+def test_product_cannot_move_to_inactive_vendor(client, db, make_user, as_user):
+    p = product(db)
+    off = vendor(db, is_active=False)
+    as_user(make_user("Admin"))
+    r = client.patch(f"{API}/products/{p.id}", json={"vendor_id": off.id})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "vendor_inactive"
+    db.refresh(p)
+    assert p.vendor_id != off.id
+
+
+def test_product_cannot_be_created_on_inactive_vendor(client, db, make_user, as_user):
+    off = vendor(db, is_active=False)
+    as_user(make_user("Admin"))
+    r = client.post(
+        f"{API}/products", json={"vendor_id": off.id, "name": "Ghost", "price": "1.00"}
+    )
+    assert r.status_code == 422 and r.json()["error"]["code"] == "vendor_inactive"
+
+
+def test_csv_import_reports_inactive_vendor_and_bad_url(client, db, make_user, as_user):
+    vendor(db, name="Import Inactive", is_active=False)
+    as_user(make_user("Admin"))
+    r = _import(
+        client,
+        "name,vendor,price,url\n"
+        "Stapler,Import Inactive,1.00,\n"
+        "Tape,Import Active New,1.00,javascript:x\n",
+    )
+    body = r.json()
+    assert body["created"] == 0
+    assert [e["row"] for e in body["errors"]] == [2, 3]
+    assert body["errors"][0]["message"] == "vendor: vendor is inactive"
+    assert db.scalar(select(Product).where(Product.name == "Stapler")) is None

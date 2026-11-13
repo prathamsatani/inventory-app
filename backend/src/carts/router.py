@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, aliased
 from src.audit.service import log
 from src.auth.dependencies import get_db, require
 from src.auth.models import User
+from src.auth.permissions import has_permission
 from src.carts import schemas as s
 from src.carts import service
 from src.carts.models import Cart, CartItem, CartStatus, CartVendorNote, ItemStatus
@@ -28,7 +29,7 @@ from src.carts.service import err, get_cart, get_line, label, money, open_cart
 from src.notifications.service import active_user_ids, notify, user_ids_with_permission
 from src.products.models import Product, Vendor
 from src.products.router import paginate
-from src.schemas import Page, user_ref
+from src.schemas import Page, csv_cell, user_ref
 
 router = APIRouter(tags=["carts"])
 
@@ -73,6 +74,7 @@ def current_cart(
 @router.post("/carts", response_model=s.CartView, status_code=status.HTTP_201_CREATED)
 def create_cart(
     data: s.CartCreate,
+    request: Request,
     user: User = Depends(cart_create),
     db: Session = Depends(get_db),
 ):
@@ -82,6 +84,7 @@ def create_cart(
             db.add(cart)
     except IntegrityError:  # unique index one_open_cart
         raise err(409, "open_cart_exists", "Another cart is already open.") from None
+    log(db, user.id, "cart.created", "cart", cart.id, request=request)
     notify(
         db,
         active_user_ids(db),
@@ -126,8 +129,7 @@ def list_carts(
         .outerjoin(by, by.id == Cart.ordered_by)
         .order_by(when.desc(), Cart.id.desc())
     )
-    if status_:
-        q = q.where(Cart.status == status_)
+    q = q.where(Cart.status == (status_ or CartStatus.ordered))  # FR-HIST-1
     if from_:
         q = q.where(when >= datetime.combine(from_, time.min, UTC))
     if to:
@@ -170,7 +172,15 @@ def get_cart_view(
     user: User = Depends(history_read),
     db: Session = Depends(get_db),
 ):
-    return service.cart_view(db, get_cart(db, cart_id), user)
+    cart = get_cart(db, cart_id)
+    # FR-HIST-1: history is ordered carts; open needs cart:read, cancelled is admin-only.
+    if cart.status == CartStatus.cancelled and not has_permission(
+        user, "cart:manage_any"
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Cart not found.")
+    if cart.status == CartStatus.open and not has_permission(user, "cart:read"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Missing permission: cart:read")
+    return service.cart_view(db, cart, user)
 
 
 @router.post("/carts/{cart_id}/cancel", response_model=s.CartView)
@@ -383,11 +393,6 @@ def get_summary(
     return service.summary(db, get_cart(db, cart_id))
 
 
-def _cell(text: str) -> str:
-    """Neutralise spreadsheet formulas in free-text cells (CSV injection)."""
-    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
-
-
 @router.get("/carts/{cart_id}/summary.csv")
 def get_summary_csv(
     cart_id: int,
@@ -404,8 +409,8 @@ def get_summary_csv(
             for line in g.lines:
                 w.writerow(
                     [
-                        _cell(g.vendor.name),
-                        _cell(line.product_name),
+                        csv_cell(g.vendor.name),
+                        csv_cell(line.product_name),
                         line.quantity,
                         line.unit_price,
                         line.subtotal,

@@ -125,6 +125,12 @@ def create_product(
     db: Session, data: ProductIn, actor: User, request: Request
 ) -> tuple[Product, Vendor]:
     vendor = _get_vendor(db, data.vendor_id)
+    # Also covers resolve-with-new-product: an inactive vendor must not reach checkout.
+    if not vendor.is_active:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"code": "vendor_inactive", "message": "That vendor is inactive."},
+        )
     product = Product(**data.model_dump())
     with unique_or_409(db, PRODUCT_TAKEN):
         db.add(product)
@@ -261,6 +267,11 @@ def patch_product(
     )
     changes = data.model_dump(exclude_unset=True)
     vendor = _get_vendor(db, changes.get("vendor_id", product.vendor_id))
+    if "vendor_id" in changes and not vendor.is_active:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"code": "vendor_inactive", "message": "That vendor is inactive."},
+        )
     with unique_or_409(db, PRODUCT_TAKEN):
         for k, v in changes.items():
             setattr(product, k, v)
@@ -329,6 +340,9 @@ def import_products(
             db.add(vendor)
             db.flush()
             vendors_created += 1
+        elif not vendor.is_active:
+            errors.append({"row": line, "message": "vendor: vendor is inactive"})
+            continue
         fields = row.model_dump(exclude={"vendor"})
         product = products.get((vendor.id, row.name.lower()))
         if product is None:

@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.audit.service import log
@@ -320,6 +321,22 @@ def _request_json(item: CartItem) -> dict:
     return d
 
 
+def requester_line(
+    db: Session, cart_id: int, user_id: int, product_id: int
+) -> CartItem | None:
+    """The user's line for this product, locked so a merge can't lose an update."""
+    return db.scalar(
+        select(CartItem)
+        .where(
+            CartItem.cart_id == cart_id,
+            CartItem.user_id == user_id,
+            CartItem.product_id == product_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 def resolve_request(
     db: Session,
     cart: Cart,
@@ -334,7 +351,7 @@ def resolve_request(
         product = db.get(Product, data.product_id)
         if product is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
-        if not product.is_active:
+        if not (product.is_active and db.get(Vendor, product.vendor_id).is_active):
             raise err(422, "product_inactive", "This product is no longer available.")
     else:
         np = data.new_product
@@ -344,25 +361,24 @@ def resolve_request(
             db, ProductIn(vendor_id=vendor_id, **fields), user, request
         )
     before = _request_json(item)
-    existing = db.scalar(
-        select(CartItem).where(
-            CartItem.cart_id == cart.id,
-            CartItem.user_id == item.user_id,
-            CartItem.product_id == product.id,
-        )
-    )
-    # ponytail: a concurrent add of the same product by the requester can hit the unique
-    # constraint here (500); lock the requester's lines if that ever shows up.
-    if existing:
+    existing = requester_line(db, cart.id, item.user_id, product.id)
+    if existing is None:
+        try:
+            with db.begin_nested():
+                item.product_id = product.id
+                item.status = ItemStatus.active
+                item.resolved_by = user.id
+                item.resolved_at = func.now()
+            line_id = item.id
+        except IntegrityError as e:
+            if getattr(e.orig, "pgcode", None) != "23505":
+                raise
+            # The requester added this product concurrently: merge into that line.
+            existing = requester_line(db, cart.id, item.user_id, product.id)
+    if existing is not None:
         existing.quantity += item.quantity
         db.delete(item)
         line_id = existing.id
-    else:
-        item.product_id = product.id
-        item.status = ItemStatus.active
-        item.resolved_by = user.id
-        item.resolved_at = func.now()
-        line_id = item.id
     log(
         db,
         user.id,

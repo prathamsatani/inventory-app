@@ -142,7 +142,8 @@ export function AdminCart() {
                   </p>
                   {r.req_description && <p className="text-muted">{r.req_description}</p>}
                   {r.req_notes && <p className="text-muted">Notes: {r.req_notes}</p>}
-                  {r.req_url && (
+                  {r.req_url && !/^https?:\/\//i.test(r.req_url) && <p className="text-muted break-all">Link: {r.req_url}</p>}
+                  {r.req_url && /^https?:\/\//i.test(r.req_url) && (
                     <a href={r.req_url} target="_blank" rel="noopener noreferrer" className="underline">
                       Link
                     </a>
