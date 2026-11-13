@@ -72,11 +72,13 @@ GET   /vendors?include_inactive=false                 catalog:read → Page<Vend
 POST  /vendors {name, contact_email?, phone?, website?, notes?}  catalog:manage or request:resolve → 201 Vendor
 PATCH /vendors/{id} {…, is_active?}                   catalog:manage → Vendor
 GET   /products?q=&vendor_id=&include_inactive=false&limit&offset  catalog:read → Page<Product>
-POST  /products {vendor_id, name, price, weight?, url?, sku?}  catalog:manage or request:resolve → 201 Product
-PATCH /products/{id} {…, is_active?}                  catalog:manage → Product
+POST  /products {vendor_id, name, price, weight?, url?, sku?}  catalog:manage or request:resolve → 201 Product | 422 vendor_inactive
+PATCH /products/{id} {…, is_active?}                  catalog:manage → Product | 422 vendor_inactive (moving to an inactive vendor)
 POST  /products/import  multipart `file` CSV (header: name,vendor,price,weight,url,sku; unknown vendors created)
-      catalog:manage → {created, updated, errors: [{row, message}]}
+      catalog:manage → {created, updated, errors: [{row, message}]}  (rows for inactive vendors are errors)
 ```
+`url`, `website` and `req_url` must be `http://` or `https://` URLs (422 otherwise). Free-text
+`notes`, `note`, `req_description`, `req_notes` are capped at 2000 chars.
 `Vendor` = `{id, name, contact_email, phone, website, notes, is_active}`
 `Product` = `{id, name, price, weight, url, sku, is_active, vendor: {id, name}}` (weight: string|null)
 
@@ -85,9 +87,10 @@ POST  /products/import  multipart `file` CSV (header: name,vendor,price,weight,u
 ```
 GET  /carts/current                     cart:read → CartView | 404 no_open_cart   (ETag)
 POST /carts {title?, target_date?}      cart:create → 201 CartView | 409 open_cart_exists
-GET  /carts?status=ordered&from=&to=&vendor_id=&product_id=&limit&offset   history:read
+GET  /carts?status=ordered&from=&to=&vendor_id=&product_id=&limit&offset   history:read (status defaults to ordered)
      → Page<{id, title, status, created_at, ordered_at, ordered_by: UserRef|null, item_count, total_cost}>
-GET  /carts/{id}                        history:read → CartView (ordered carts use snapshot prices/names)
+GET  /carts/{id}                        history:read → CartView (ordered carts use snapshot prices/names);
+     open carts also need cart:read (403), cancelled carts need cart:manage_any (404 otherwise)
 POST /carts/{id}/cancel                 cart:delete → CartView (open carts only)
 POST /carts/{id}/items {product_id, quantity}      cart:edit_own → 201 Item (adds to own existing line)
 PATCH /carts/{id}/items/{item_id} {quantity}       owner or cart:manage_any → Item
@@ -136,7 +139,7 @@ GET  /me/history?limit&offset           history:read
 re-derives it. `detail_score` = number of optional request fields filled (UI warns at 0).
 
 Events the carts agent emits (via `src.notifications.service.notify` and `src.audit.service.log`):
-cart.created (all active users), cart.checked_out (all active users), cart.cancelled (audit),
+cart.created (all active users + audit), cart.checked_out (all active users), cart.cancelled (audit),
 item.changed_by_admin / item.removed_by_admin (owner + audit), request.submitted (users with
 request:resolve), request.resolved / request.rejected (requester + audit), catalog.* (audit).
 

@@ -303,3 +303,16 @@ def test_suggestions_use_last_six_carts(client, admin, cart, product):
         ("Sometimes", 3),
     ]
     assert items[0]["vendor_name"] == staple["vendor"]
+
+
+def test_participation_csv_neutralises_formulas(
+    client, admin, make_user, cart, product
+):
+    evil = make_user(fname='=HYPERLINK("x")', lname="Y")
+    cart([(evil, product("A"), 1)])
+    r = client.get(f"{URL}/participation", params={"format": "csv"})
+    assert "'=HYPERLINK" in r.text and "\n=HYPERLINK" not in r.text
+
+
+def test_db_sessions_are_pinned_to_utc(db):
+    assert db.execute(text("SHOW timezone")).scalar() == "UTC"

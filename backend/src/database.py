@@ -15,5 +15,10 @@ class Base(DeclarativeBase):
     }
 
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+# UTC sessions: analytics date_trunc/date casts must not depend on the server timezone.
+engine = create_engine(
+    settings.database_url,
+    pool_pre_ping=True,
+    connect_args={"options": "-c timezone=UTC"},
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False)

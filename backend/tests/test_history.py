@@ -2,7 +2,10 @@
 
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
 from test_carts import API, add, new_cart, product, vendor
+
+from src.auth.models import Permission, UserPermissionOverride
 
 
 def _ordered_cart(client, as_user, admin, items, title=None):
@@ -89,3 +92,36 @@ def test_me_history_lists_only_own_items_from_ordered_carts(
         "unit_price": "1.25",
         "subtotal": "5.00",
     }
+
+
+def test_history_list_defaults_to_ordered_carts(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    ordered = _ordered_cart(client, as_user, admin, [(admin, product(db), 1)])
+    open_id = new_cart(client, as_user, admin)
+    as_user(make_user())
+    ids = _ids(client)
+    assert ordered in ids and open_id not in ids
+    assert open_id in _ids(client, status="open")  # explicit filter still works
+
+
+def test_history_detail_guards_open_and_cancelled_carts(client, db, make_user, as_user):
+    admin, boss = make_user("Admin"), make_user("Superadmin")
+    open_id = new_cart(client, as_user, admin)
+    general = make_user()
+    as_user(general)
+    assert client.get(f"{API}/carts/{open_id}").status_code == 200
+    perm = db.scalar(select(Permission).where(Permission.name == "cart:read"))
+    db.add(
+        UserPermissionOverride(user_id=general.id, permission_id=perm.id, allow=False)
+    )
+    db.flush()
+    db.refresh(general)
+    assert client.get(f"{API}/carts/{open_id}").status_code == 403
+
+    as_user(boss)
+    assert client.post(f"{API}/carts/{open_id}/cancel").status_code == 200
+    as_user(make_user())
+    assert client.get(f"{API}/carts/{open_id}").status_code == 404
+    as_user(admin)  # cart:manage_any
+    r = client.get(f"{API}/carts/{open_id}")
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"

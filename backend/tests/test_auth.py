@@ -288,3 +288,20 @@ def test_frontend_origin_and_safe_methods_pass(api, member):
     assert ok.status_code == 200
     r = api.get("/api/v1/users/me", headers={"Origin": "https://evil.example"})
     assert r.status_code == 200
+
+
+def test_register_race_on_email_is_409(api, member, monkeypatch):
+    from src.auth import router
+
+    monkeypatch.setattr(router, "_user_by_email", lambda db, email: None)
+    r = api.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "member@example.org",
+            "password": PW,
+            "fname": "A",
+            "lname": "B",
+        },
+    )
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "email_taken"

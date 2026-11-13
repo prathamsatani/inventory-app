@@ -252,3 +252,18 @@ def test_only_superadmin_cancels_and_cart_is_then_closed(
     assert again.status_code == 409
     # A new cart can be opened once the old one is cancelled.
     assert client.post(f"{API}/carts", json={}).status_code == 201
+
+
+def test_cart_creation_is_audited(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    (row,) = audits(db, "cart.created", cart_id)
+    assert row.actor_id == admin.id and row.entity_type == "cart"
+
+
+def test_summary_csv_neutralises_formulas(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    add(client, cart_id, product(db, name="=SUM(A1)").id)
+    r = client.get(f"{API}/carts/{cart_id}/summary.csv")
+    assert ",'=SUM(A1)," in r.text

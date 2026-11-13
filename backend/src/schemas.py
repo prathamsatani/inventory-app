@@ -16,3 +16,8 @@ class Page[T](BaseModel):
 
 def user_ref(user) -> UserRef:
     return UserRef(id=user.id, name=f"{user.fname} {user.lname}")
+
+
+def csv_cell(text: str) -> str:
+    """Neutralise spreadsheet formulas in free-text cells (CSV injection)."""
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
