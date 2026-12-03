@@ -146,7 +146,8 @@ def create_app(
     async def healthz():
         try:
             async with engine.connect() as conn:
-                await conn.execute(text("SELECT 1"))
+                # Also proves the migrations ran (schema bot is in place).
+                await conn.execute(text("SELECT 1 FROM bot.inbound_messages LIMIT 0"))
         except Exception:  # noqa: BLE001 - any failure means unhealthy
             return JSONResponse({"status": "db_unavailable"}, status_code=503)
         return {"status": "ok"}

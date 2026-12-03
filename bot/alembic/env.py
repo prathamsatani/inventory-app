@@ -54,7 +54,9 @@ def run_migrations_online() -> None:
         )
         if not exists:
             connection.execute(text(f'CREATE SCHEMA "{SCHEMA}"'))
-            connection.commit()
+        # End the transaction the check began; otherwise Alembic treats it as an
+        # outer transaction, never commits it, and the upgrade is rolled back.
+        connection.commit()
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
