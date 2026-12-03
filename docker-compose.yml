@@ -1,4 +1,4 @@
-# Local development database. api/web containers are added with deployment (M7).
+# Local development database only. The full stack is docker-compose.prod.yml (deploy/README.md).
 services:
   db:
     image: postgres:16
