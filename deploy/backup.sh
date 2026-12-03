@@ -10,8 +10,9 @@ KEEP_DAYS="${KEEP_DAYS:-14}"
 mkdir -p "$DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$DIR/inventory-$STAMP.dump"
-docker compose -f docker-compose.prod.yml --env-file deploy/.env exec -T db \
-  pg_dump -U postgres -d inventory --format=custom > "$OUT.partial"
+# DC: the compose command (overridable for a test stack).
+DC="${DC:-docker compose -f docker-compose.prod.yml --env-file deploy/.env}"
+$DC exec -T db pg_dump -U postgres -d inventory --format=custom > "$OUT.partial"
 mv "$OUT.partial" "$OUT"
 find "$DIR" -name 'inventory-*.dump' -type f -mtime "+$KEEP_DAYS" -delete
 echo "$(date -u +%FT%TZ) backup ok: $OUT ($(wc -c < "$OUT") bytes)"
