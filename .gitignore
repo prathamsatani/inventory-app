@@ -3,3 +3,8 @@
 .vscode
 .claude
 .venv
+docs/
+
+.env
+.env.*
+!.env.example
