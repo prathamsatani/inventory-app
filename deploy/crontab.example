@@ -1,0 +1,6 @@
+# Host crontab for the VM (crontab -e). Paths assume the repo is at /opt/inventory-app.
+CD=/opt/inventory-app
+DC="docker compose -f docker-compose.prod.yml --env-file deploy/.env"
+30 2 * * * $CD/deploy/backup.sh >> /var/log/inventory-backup.log 2>&1
+0 3 * * *  cd $CD && $DC exec -T api python -m src.cli maintenance >> /var/log/inventory-maintenance.log 2>&1
+5 3 * * *  cd $CD && $DC exec -T bot python -m src.cli maintenance >> /var/log/inventory-maintenance.log 2>&1
