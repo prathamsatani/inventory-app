@@ -1,15 +1,19 @@
 # API contract (v1)
 
-The source of truth for parallel backend/frontend work. Requirement IDs refer to
-`docs/SRS.docx`; design sections to `docs/Solution_Design.docx`. The running API also
+The source of truth for parallel backend/frontend/bot work. Requirement IDs refer to
+`docs/SRS_v0.2.docx`; design sections to `docs/Solution_Design_v0.2.docx` (v1.0 numbers
+in older notes refer to `docs/SRS.docx` / `docs/Solution_Design.docx`). The running API also
 serves OpenAPI at `/api/openapi.json`. If you change a shape, update this file.
 
 ## Conventions
 
 - Base path `/api/v1`. JSON only, snake_case. The browser calls it same-origin through
   the Next.js rewrite `/api/:path*` → `${API_ORIGIN}/api/:path*` (default `http://localhost:8000`).
-- Auth: HttpOnly cookie `session` (JWT), set by register/login, renewed by the API on
-  any response when < 30 min remain. `Authorization: Bearer <jwt>` is also accepted.
+- Auth: HttpOnly cookie `session` (JWT), set by login / console setup, renewed by the API
+  on any response when < 30 min remain. `Authorization: Bearer <jwt>` is also accepted.
+  The WhatsApp bot uses Bearer **bot tokens** (claim `ch: "wa"`, 10 min, never renewed,
+  refused as a cookie) issued by `POST /internal/identify`; audit rows record
+  `channel: "bot"` for actions taken with them, `"console"` otherwise.
 - Timestamps: ISO 8601 UTC. Dates: `YYYY-MM-DD`. **Money: decimal strings** (`"12.50"`).
   Analytics ratios (support/confidence/lift): JSON numbers.
 - Lists: `?limit=` (default 50, max 200) & `?offset=` → `{ "items": [...], "total": n }`.
@@ -18,7 +22,10 @@ serves OpenAPI at `/api/openapi.json`. If you change a shape, update this file.
   401 → frontend redirects to `/login?next=`. 403 missing permission. 404 not found (also
   for resources whose existence must not leak). 409 state conflict. 422 validation. 429 rate limit.
   Named 409 codes: `cart_closed`, `open_cart_exists`, `no_open_cart`(404), `requests_pending`,
-  `cart_empty`, `last_superadmin`, `email_taken`, `cannot_modify_self`, `not_pending`.
+  `cart_empty`, `last_superadmin`, `email_taken`, `phone_taken`, `cannot_modify_self`,
+  `not_pending`, `not_denied`, `not_deactivated`, `not_sending`. Named 403: `no_console_access`.
+  Some errors carry extra keys next to `code`/`message` (e.g. `not_pending` on a join
+  decision adds `status` and `decided_by: UserRef|null`).
 - Polled endpoints (`GET /carts/current`, `GET /notifications/unread-count`) send `ETag`
   and honour `If-None-Match` with `304`.
 
@@ -27,30 +34,54 @@ serves OpenAPI at `/api/openapi.json`. If you change a shape, update this file.
 | Role | Adds (inherits parent's) |
 |---|---|
 | General User | user:edit_own, catalog:read, cart:read, cart:edit_own, request:create, history:read |
-| Admin | catalog:manage, cart:manage_any, request:resolve, cart:create, cart:checkout, order:export, analytics:view |
+| Admin | catalog:manage, cart:manage_any, request:resolve, cart:create, cart:checkout, order:export, analytics:view, user:approve |
 | Superadmin | user:manage, cart:delete, rbac:manage, audit:read |
 
 ## Auth & users — owner: auth agent
 
+Members join on WhatsApp (see Internal); there is no web registration. The console is
+for users with an **Admin-level permission** (any permission General User lacks).
 ```
-POST /auth/register   {email, password, fname, lname, contact_number?, region?} → 201 Me (+cookie)
-                      password 10–128 chars, ≠ email. 409 email_taken.
 POST /auth/login      {email, password} → 200 Me (+cookie) | 401 invalid_credentials | 429 rate_limited
+                      | 403 no_console_access (right password, General-User-only; no cookie)
+                      Needs status "active" and a password (bot-only members have none).
 POST /auth/logout     → 204 (revokes all of the user's sessions, clears cookie)
 POST /auth/password-reset/request {email} → 202 always. Dev (no SMTP_HOST): link logged to stdout.
 POST /auth/password-reset/confirm {token, password} → 204
+POST /auth/console-setup/link  Admin-level, any session (the bot calls it with a bot token)
+                      → {url, expires_in_minutes: 30} | 403 no_console_access
+                      url = `${CONSOLE_URL}/console-setup?token=…`, one-time.
+POST /auth/console-setup/confirm {token, email, password} → 200 Me (+cookie)
+                      | 400 invalid_token (expired/used/other kind) | 409 email_taken | 422
+                      Sets console email + password; ends the user's other sessions/bot tokens.
 GET  /users/me        → Me
 PATCH /users/me       {fname?, lname?, contact_number?, region?} → Me
 POST /users/me/password {current_password, new_password} → 204 (+fresh cookie; other sessions revoked)
+GET   /users/me/preferences          → {mute_broadcasts}
+PATCH /users/me/preferences {mute_broadcasts} → {mute_broadcasts}
+      Mutes cart.created / cart.checked_out on WhatsApp only (FR-NOT-8).
 ```
-`Me` = `{id, email, fname, lname, contact_number, region, is_active, created_at, role: {id, name}, permissions: [string]}`
+`Me` = `{id, email|null, phone_number|null, fname, lname, contact_number, region, status,
+is_active, created_at, role: {id, name}, permissions: [string]}`. `status` is
+`pending|active|denied|deactivated`; `is_active` = (status == "active"). `phone_number` is E.164.
 (`permissions` = effective permissions; the UI uses it to hide controls.)
 
 ```
-GET   /users?q=&role_id=&is_active=&limit&offset      user:manage → Page<UserAdmin>
+GET   /users?q=&role_id=&status=&is_active=&limit&offset  user:manage → Page<UserAdmin>
+      q matches name, email or phone.
 GET   /users/{id}                                     user:manage → UserDetail
-PATCH /users/{id} {fname?, lname?, contact_number?, region?, email?}  user:manage → UserDetail
+PATCH /users/{id} {fname?, lname?, contact_number?, region?, email?, phone_number?}
+      user:manage → UserDetail | 409 email_taken | phone_taken. phone_number accepts
+      "+44 7700 900123" / "447700900123", stored "+447700900123"; audited as user.phone_changed.
 POST  /users/{id}/deactivate | /reactivate            user:manage → UserDetail
+      reactivate of a pending/denied account → 409 not_deactivated (use approve/deny).
+GET   /users/join-requests?status=pending|denied&limit&offset  user:approve
+      → Page<{id, fname, lname, phone_number, status, requested_at}> (oldest first)
+POST  /users/{id}/approve | /deny                     user:approve → UserDetail
+      | 409 not_pending {status, decided_by} — first decision wins (FR-ONB-7).
+      Notifies the requester (member.approved / member.denied).
+POST  /users/{id}/clear-denial                        user:approve → 204 | 409 not_denied
+      Deletes the denied account so the number may ask again (audited with the row).
 PUT   /users/{id}/role {role_id}                      rbac:manage → UserDetail
 PUT   /users/{id}/overrides/{permission} {allow: bool} rbac:manage → UserDetail
 DELETE /users/{id}/overrides/{permission}             rbac:manage → UserDetail
@@ -72,6 +103,7 @@ GET   /vendors?include_inactive=false                 catalog:read → Page<Vend
 POST  /vendors {name, contact_email?, phone?, website?, notes?}  catalog:manage or request:resolve → 201 Vendor
 PATCH /vendors/{id} {…, is_active?}                   catalog:manage → Vendor
 GET   /products?q=&vendor_id=&include_inactive=false&limit&offset  catalog:read → Page<Product>
+GET   /products/{id}                                  catalog:read → Product (inactive too) | 404
 POST  /products {vendor_id, name, price, weight?, url?, sku?}  catalog:manage or request:resolve → 201 Product | 422 vendor_inactive
 PATCH /products/{id} {…, is_active?}                  catalog:manage → Product | 422 vendor_inactive (moving to an inactive vendor)
 POST  /products/import  multipart `file` CSV (header: name,vendor,price,weight,url,sku; unknown vendors created)
@@ -143,6 +175,19 @@ cart.created (all active users + audit), cart.checked_out (all active users), ca
 item.changed_by_admin / item.removed_by_admin (owner + audit), request.submitted (users with
 request:resolve), request.resolved / request.rejected (requester + audit), catalog.* (audit).
 
+Each notification also carries `data` (template parameters for WhatsApp, design 7.10):
+
+| type | data |
+|---|---|
+| cart.created | {cart, by} |
+| cart.checked_out | {cart, by, total} |
+| item.changed_by_admin / item.removed_by_admin | {by, product, change, cart} |
+| request.submitted | {by, request, quantity, item_id, cart} |
+| request.resolved | {request, product, price, cart} |
+| request.rejected | {request, reason, cart} |
+| member.join_requested (to user:approve holders) | {name, phone, user_id} |
+| member.approved / member.denied (to the requester) | {fname} |
+
 ## Notifications — owner: notifications/analytics agent
 
 ```
@@ -151,7 +196,9 @@ GET  /notifications/unread-count                authenticated → {count}   (ETa
 POST /notifications/{id}/read                   own only (404 otherwise) → 204
 POST /notifications/read-all                    → 204
 ```
-`Notification` = `{id, type, message, entity_type, entity_id, created_at, read_at}`
+`Notification` = `{id, type, message, entity_type, entity_id, created_at, read_at, channel_status}`
+`channel_status` = WhatsApp delivery: `pending|sending|sent|delivered|read|failed|skipped`
+(skipped: muted broadcast, no phone, recipient not active, or older than 24 h when claimed).
 
 ## Analytics — owner: notifications/analytics agent
 
@@ -168,3 +215,27 @@ GET /analytics/suggestions               → {items: [{product_id, product_name,
 ```
 `bucket` is `"2026-10"` (month) or the cart id as a string; `label` is a display label.
 Spend values are money strings.
+
+## Internal (bot only) — owner: bot
+
+Header `X-Service-Key: <BOT_SERVICE_KEY>` on every call (401 `invalid_service_key`; 503
+`bot_disabled` when the API has no key). Not in OpenAPI; Caddy answers 404 for
+`/api/v1/internal/*` from outside. Phones may be sent as WhatsApp ids (`15551234567`).
+```
+POST /internal/identify {phone}
+     → {state: unknown|pending|active|denied|deactivated,
+        user: {id, fname, role, permissions}|null, token: string|null}   (user/token: active only)
+POST /internal/join {phone, fname, lname} → 201 {user_id} | 409 phone_taken
+     Creates a pending General User, audits member.join_requested (actor null),
+     notifies user:approve holders.
+POST /internal/outbox/claim {limit=20 (1–100)}
+     → [{id, type, message, data, entity: {type, id}, recipient: {user_id, phone, fname, status}}]
+     Rows pending (or sending with an expired lease), FOR UPDATE SKIP LOCKED, oldest first;
+     each becomes "sending" with a 2-minute lease and attempts+1. Rows that should not go out
+     are set "skipped" (not returned); a lease that expires on the 3rd attempt → "failed".
+POST /internal/outbox/{id}/result {status: sent|failed, wa_message_id?, error?} → 204
+     | 404 | 409 not_sending. failed with attempts < 3 → back to pending.
+POST /internal/outbox/status {wa_message_id, status: delivered|read|failed} → 204
+     Delivery receipts; never move a row backwards; unknown ids ignored.
+```
+

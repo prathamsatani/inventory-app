@@ -50,7 +50,9 @@ def test_patch_me_rejects_null_name_and_ignores_email(api, make_user, as_user):
 
 
 def test_change_password_needs_current_password(api, make_user):
-    make_user(email="pw@example.org", hashed_password=security.hash_password(PW))
+    make_user(
+        "Admin", email="pw@example.org", hashed_password=security.hash_password(PW)
+    )
     api.post("/api/v1/auth/login", json={"email": "pw@example.org", "password": PW})
     r = api.post(
         "/api/v1/users/me/password",
@@ -61,7 +63,9 @@ def test_change_password_needs_current_password(api, make_user):
 
 
 def test_change_password_rejects_email_as_password(api, make_user):
-    make_user(email="pw@example.org", hashed_password=security.hash_password(PW))
+    make_user(
+        "Admin", email="pw@example.org", hashed_password=security.hash_password(PW)
+    )
     api.post("/api/v1/auth/login", json={"email": "pw@example.org", "password": PW})
     r = api.post(
         "/api/v1/users/me/password",
@@ -72,7 +76,9 @@ def test_change_password_rejects_email_as_password(api, make_user):
 
 
 def test_change_password_revokes_other_sessions_keeps_this_one(api, make_user):
-    make_user(email="pw@example.org", hashed_password=security.hash_password(PW))
+    make_user(
+        "Admin", email="pw@example.org", hashed_password=security.hash_password(PW)
+    )
     creds = {"email": "pw@example.org", "password": PW}
     other = TestClient(app, client=("10.0.1.2", 1))
     other.post("/api/v1/auth/login", json=creds)

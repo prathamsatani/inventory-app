@@ -29,3 +29,14 @@ uv run python -m pytest -q
 | `DATABASE_URL` | local dev DB | Required in production |
 | `MIGRATION_DATABASE_URL` | `DATABASE_URL` | Used by Alembic |
 | `JWT_SECRET` | dev placeholder | Required in production, 32+ chars |
+| `BOT_SERVICE_KEY` | unset | Same value as in `bot/.env`; 32+ chars. Unset: `/api/v1/internal/*` answers 503 |
+| `CHANNEL_TOKEN_MINUTES` | `10` | Lifetime of the bot's per-user tokens |
+| `CONSOLE_URL` | `FRONTEND_URL` | Base of one-time console-setup links |
+
+## Commands
+
+```
+uv run python -m src.cli create-superadmin --email E --fname F --lname L [--phone +15551234567]
+uv run python -m src.cli maintenance   # nightly cron: expire 14-day join requests, drop 180-day notifications
+uv run python -m src.cli seed-demo     # dev only
+```

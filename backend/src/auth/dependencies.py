@@ -25,6 +25,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
 
     Rejects expired tokens, revoked ones (ver != token_version) and inactive users.
     Re-issues the cookie when < 30 min remain, until auth_time is SESSION_MAX_DAYS old.
+    Bot tokens (claim ch) are accepted only as Bearer and are never renewed.
     """
     creds_error = HTTPException(
         status.HTTP_401_UNAUTHORIZED,
@@ -32,6 +33,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
         headers={"WWW-Authenticate": "Bearer"},
     )
     token = request.cookies.get(security.COOKIE)
+    from_cookie = token is not None
     auth = request.headers.get("Authorization", "")
     if not token and auth[:7].lower() == "bearer ":
         token = auth[7:]
@@ -44,8 +46,16 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
         raise creds_error from None
     if user is None or not user.is_active or claims["ver"] != user.token_version:
         raise creds_error
+    if "ch" in claims:
+        # A bot token never becomes a browser cookie and is never renewed.
+        if from_cookie or claims["ch"] != security.CHANNEL_WHATSAPP:
+            raise creds_error
+        request.state.user_id = user.id
+        request.state.channel = "bot"
+        return user
 
     request.state.user_id = user.id  # for the access log
+    request.state.channel = "console"
     now = int(time.time())
     auth_time = claims.get("auth_time", claims["iat"])
     if (

@@ -1,21 +1,32 @@
-"""Profile self-service, user administration and RBAC (FR-AUTH-4, FR-ADM-1..5)."""
+"""Profile self-service, user administration, join approval and RBAC
+(FR-AUTH-4, FR-ADM-1..9, FR-ONB-4..8, FR-NOT-8)."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from src.audit import service as audit
 from src.auth import security
 from src.auth.dependencies import current_user, get_db, require
-from src.auth.models import Permission, Role, User, UserPermissionOverride
+from src.auth.models import (
+    AccountStatus,
+    Permission,
+    Role,
+    User,
+    UserPermissionOverride,
+)
 from src.auth.permissions import has_permission
-from src.schemas import Page
+from src.notifications.models import Notification
+from src.notifications.service import notify
+from src.schemas import Page, user_ref
 from src.users.schemas import (
     AdminUserUpdate,
+    JoinRequest,
     Me,
     OverrideSet,
     PasswordChange,
     PermissionOut,
+    Preferences,
     ProfileUpdate,
     RoleAssign,
     RoleCreate,
@@ -31,6 +42,7 @@ from src.users.schemas import (
 router = APIRouter(tags=["users"])
 manage_users = require("user:manage")
 manage_rbac = require("rbac:manage")
+approve_users = require("user:approve")
 
 
 def _get_user(db: Session, user_id: int) -> User:
@@ -97,7 +109,34 @@ def _update_profile(
                 409,
                 {"code": "email_taken", "message": "That email is already registered."},
             )
+    if "phone_number" in changes:
+        taken = db.scalar(
+            select(User.id).where(
+                User.phone_number == changes["phone_number"], User.id != user.id
+            )
+        )
+        if taken:
+            raise HTTPException(
+                409,
+                {
+                    "code": "phone_taken",
+                    "message": "That number already has an account.",
+                },
+            )
     changes = {k: v for k, v in changes.items() if getattr(user, k) != v}
+    phone = changes.pop("phone_number", None)
+    if phone is not None:  # FR-ADM-9: its own audit action
+        audit.log(
+            db,
+            actor.id,
+            "user.phone_changed",
+            "user",
+            user.id,
+            {"phone_number": user.phone_number},
+            {"phone_number": phone},
+            request,
+        )
+        user.phone_number = phone
     if not changes:
         return
     before = {k: getattr(user, k) for k in changes}
@@ -143,6 +182,146 @@ def change_password(
     security.set_session_cookie(response, user)
 
 
+@router.get("/users/me/preferences", response_model=Preferences)
+def get_preferences(user: User = Depends(current_user)):
+    return user
+
+
+@router.patch("/users/me/preferences", response_model=Preferences)
+def update_preferences(
+    body: Preferences,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    user.mute_broadcasts = body.mute_broadcasts
+    db.commit()
+    return user
+
+
+# --- Join approval (user:approve). Declared before /users/{user_id}.
+
+
+def _not_pending(user: User, decider: User | None) -> HTTPException:
+    """FR-ONB-7: tell a late Admin who decided first, and what."""
+    who = f"{decider.fname} {decider.lname}" if decider else "Someone"
+    verb = {
+        AccountStatus.active: "approved",
+        AccountStatus.denied: "denied",
+    }.get(user.status, f"marked as {user.status.value}")
+    return HTTPException(
+        409,
+        {
+            "code": "not_pending",
+            "message": f"{who} already {verb} this request.",
+            "status": user.status.value,
+            "decided_by": user_ref(decider).model_dump() if decider else None,
+        },
+    )
+
+
+def _decide(
+    db: Session, actor: User, user_id: int, approve: bool, request: Request
+) -> User:
+    # Locked, so of two Admins tapping at once exactly one decides (FR-ONB-7).
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if user is None:
+        raise HTTPException(404, "User not found.")
+    if user.status != AccountStatus.pending:
+        decider = db.get(User, user.decided_by) if user.decided_by else None
+        raise _not_pending(user, decider)
+    user.status = AccountStatus.active if approve else AccountStatus.denied
+    user.decided_by = actor.id
+    user.decided_at = func.now()
+    kind = "approved" if approve else "denied"
+    audit.log(db, actor.id, f"member.{kind}", "user", user.id, request=request)
+    notify(
+        db,
+        [user.id],
+        f"member.{kind}",
+        f"Welcome, {user.fname}! You can now add things to the shared cart."
+        if approve
+        else "Your request to join wasn't approved. Please talk to a household Admin.",
+        "user",
+        user.id,
+        data={"fname": user.fname},
+    )
+    db.commit()
+    return user
+
+
+@router.get("/users/join-requests", response_model=Page[JoinRequest])
+def list_join_requests(
+    status: AccountStatus = AccountStatus.pending,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    _: User = Depends(approve_users),
+    db: Session = Depends(get_db),
+):
+    """Pending requests by default; status=denied lists numbers to clear (FR-ADM-8)."""
+    if status not in (AccountStatus.pending, AccountStatus.denied):
+        raise security.invalid("status", "Use pending or denied.")
+    stmt = select(User).where(User.status == status)
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
+    users = db.scalars(
+        stmt.order_by(User.created_at, User.id).limit(limit).offset(offset)
+    )
+    return Page(items=[JoinRequest.model_validate(u) for u in users], total=total)
+
+
+@router.post("/users/{user_id}/approve", response_model=UserDetail)
+def approve_member(
+    user_id: int,
+    request: Request,
+    actor: User = Depends(approve_users),
+    db: Session = Depends(get_db),
+):
+    return detail(_decide(db, actor, user_id, True, request))
+
+
+@router.post("/users/{user_id}/deny", response_model=UserDetail)
+def deny_member(
+    user_id: int,
+    request: Request,
+    actor: User = Depends(approve_users),
+    db: Session = Depends(get_db),
+):
+    return detail(_decide(db, actor, user_id, False, request))
+
+
+@router.post("/users/{user_id}/clear-denial", status_code=204)
+def clear_denial(
+    user_id: int,
+    request: Request,
+    actor: User = Depends(approve_users),
+    db: Session = Depends(get_db),
+):
+    """FR-ONB-8: delete a denied account (it never owned anything) so the number can
+    ask to join again."""
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if user is None:
+        raise HTTPException(404, "User not found.")
+    if user.status != AccountStatus.denied:
+        raise HTTPException(
+            409,
+            {"code": "not_denied", "message": "Only a denied request can be cleared."},
+        )
+    before = {
+        "phone_number": user.phone_number,
+        "fname": user.fname,
+        "lname": user.lname,
+        "status": user.status.value,
+        "decided_by": user.decided_by,
+        "decided_at": user.decided_at.isoformat() if user.decided_at else None,
+        "created_at": user.created_at.isoformat(),
+    }
+    audit.log(
+        db, actor.id, "member.denial_cleared", "user", user.id, before, None, request
+    )
+    db.execute(delete(Notification).where(Notification.user_id == user.id))
+    db.delete(user)
+    db.commit()
+
+
 # --- User administration (user:manage)
 
 
@@ -154,6 +333,7 @@ def change_password(
 def list_users(
     q: str | None = Query(None, max_length=100),
     role_id: int | None = None,
+    status: AccountStatus | None = None,
     is_active: bool | None = None,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -165,11 +345,14 @@ def list_users(
         stmt = stmt.where(
             or_(
                 User.email.ilike(like),
+                User.phone_number.ilike(like),
                 (User.fname + " " + User.lname).ilike(like),
             )
         )
     if role_id is not None:
         stmt = stmt.where(User.role_id == role_id)
+    if status is not None:
+        stmt = stmt.where(User.status == status)
     if is_active is not None:
         stmt = stmt.where(User.is_active == is_active)
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
@@ -228,6 +411,15 @@ def reactivate_user(
 ):
     _not_self(actor, user_id)
     user = _get_user(db, user_id)
+    if user.status in (AccountStatus.pending, AccountStatus.denied):
+        # Joining goes through approve/deny, never around it.
+        raise HTTPException(
+            409,
+            {
+                "code": "not_deactivated",
+                "message": "This is a join request; approve or deny it instead.",
+            },
+        )
     if not user.is_active:
         user.is_active = True
         audit.log(db, actor.id, "user.reactivated", "user", user.id, request=request)

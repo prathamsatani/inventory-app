@@ -81,7 +81,9 @@ def test_checkout_summary_aggregates_across_users(client, db, make_user, as_user
     ]  # fmt: skip
     assert b["subtotal"] == "5.00"
     assert audits(db, "cart.checkout", cart_id)[0].actor_id == admin.id
-    assert len(notes(db, general.id, "cart.checked_out")) == 1
+    (note,) = notes(db, general.id, "cart.checked_out")
+    assert note.data["total"] == "192.50"  # WhatsApp template parameters
+    assert note.data["by"] == f"{admin.fname} {admin.lname}"
     view = client.get(f"{API}/carts/{cart_id}").json()
     assert view["ordered_by"]["id"] == admin.id
     assert all(not i["can_edit"] for g in view["vendors"] for i in g["items"])

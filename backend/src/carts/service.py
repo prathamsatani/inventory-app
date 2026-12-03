@@ -275,6 +275,12 @@ def change_quantity(
             f"{user.fname} {user.lname} changed your {name} in {label(cart)} from {before} to {qty}.",
             "cart",
             cart.id,
+            data={
+                "by": f"{user.fname} {user.lname}",
+                "product": name,
+                "change": f"quantity {before} → {qty}",
+                "cart": label(cart),
+            },
         )
 
 
@@ -305,6 +311,12 @@ def remove_item(
             f"{user.fname} {user.lname} removed your {name} (x{item.quantity}) from {label(cart)}.",
             "cart",
             cart.id,
+            data={
+                "by": f"{user.fname} {user.lname}",
+                "product": name,
+                "change": "removed",
+                "cart": label(cart),
+            },
         )
     db.delete(item)
 
@@ -400,6 +412,12 @@ def resolve_request(
         f'Your request "{item.req_name}" was added to {label(cart)} as {product.name}.',
         "cart",
         cart.id,
+        data={
+            "request": item.req_name,
+            "product": product.name,
+            "price": str(product.price),
+            "cart": label(cart),
+        },
     )
     return line_id
 
@@ -424,6 +442,7 @@ def reject_request(
         f'Your request "{item.req_name}" in {label(cart)} was rejected: {reason}',
         "cart",
         cart.id,
+        data={"request": item.req_name, "reason": reason, "cart": label(cart)},
     )
     db.delete(item)
 
@@ -471,6 +490,11 @@ def checkout(db: Session, cart_id: int, user: User, request: Request) -> s.Summa
     cart.ordered_by = user.id
     cart.ordered_at = func.now()
     log(db, user.id, "cart.checkout", "cart", cart.id, request=request)
+    total = db.scalar(
+        select(
+            func.coalesce(func.sum(CartItem.quantity * CartItem.snap_unit_price), 0)
+        ).where(CartItem.cart_id == cart.id, CartItem.status == ItemStatus.active)
+    )
     notify(
         db,
         active_user_ids(db),
@@ -478,6 +502,11 @@ def checkout(db: Session, cart_id: int, user: User, request: Request) -> s.Summa
         f"{label(cart)} was checked out by {user.fname} {user.lname}.",
         "cart",
         cart.id,
+        data={
+            "cart": label(cart),
+            "by": f"{user.fname} {user.lname}",
+            "total": str(total),
+        },
     )
     db.commit()
     return summary(db, cart)

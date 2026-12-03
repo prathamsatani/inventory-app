@@ -21,8 +21,15 @@ from src.audit import service as audit
 from src.audit.models import AuditLog
 from src.auth import security
 from src.auth.dependencies import current_user, get_db
-from src.auth.models import Role, User
-from src.auth.schemas import Login, Register, ResetConfirm, ResetRequest
+from src.auth.models import User
+from src.auth.permissions import has_console_access
+from src.auth.schemas import (
+    ConsoleSetupConfirm,
+    ConsoleSetupLink,
+    Login,
+    ResetConfirm,
+    ResetRequest,
+)
 from src.config import settings
 from src.users.schemas import Me, me
 
@@ -35,6 +42,22 @@ FAILED_LOGIN_WINDOW = timedelta(minutes=15)
 
 def _user_by_email(db: Session, email: str) -> User | None:
     return db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+
+
+def _email_taken() -> HTTPException:
+    return HTTPException(
+        409, {"code": "email_taken", "message": "That email is already registered."}
+    )
+
+
+def _no_console_access() -> HTTPException:
+    return HTTPException(
+        403,
+        {
+            "code": "no_console_access",
+            "message": "The console is for Admins. Please use the WhatsApp bot.",
+        },
+    )
 
 
 def _check_rate_limit(db: Session, email: str, ip: str | None) -> None:
@@ -67,35 +90,11 @@ def _check_rate_limit(db: Session, email: str, ip: str | None) -> None:
         )
 
 
-@router.post("/register", status_code=201, response_model=Me)
-def register(body: Register, response: Response, db: Session = Depends(get_db)):
-    email = body.email.lower()
-    if _user_by_email(db, email):
-        raise HTTPException(
-            409, {"code": "email_taken", "message": "That email is already registered."}
-        )
-    user = User(
-        **body.model_dump(exclude={"email", "password"}),
-        email=email,
-        hashed_password=security.hash_password(body.password),
-        role=db.scalar(select(Role).where(Role.name == "General User")),
-    )
-    try:
-        with db.begin_nested():  # the pre-check races with uq_users_email_lower
-            db.add(user)
-    except IntegrityError:
-        raise HTTPException(
-            409, {"code": "email_taken", "message": "That email is already registered."}
-        ) from None
-    db.commit()
-    security.set_session_cookie(response, user)
-    return me(user)
-
-
 @router.post("/login", response_model=Me)
 def login(
     body: Login, request: Request, response: Response, db: Session = Depends(get_db)
 ):
+    request.state.channel = "console"
     email = body.email.strip().lower()
     _check_rate_limit(db, email, request.client.host if request.client else None)
     user = _user_by_email(db, email)
@@ -110,6 +109,9 @@ def login(
         raise HTTPException(
             401, {"code": "invalid_credentials", "message": "Wrong email or password."}
         )
+    if not has_console_access(db, user):
+        # Right password, wrong place: not a failed login (FR-AUTH-3).
+        raise _no_console_access()
     if new_hash:
         user.hashed_password = new_hash
     audit.log(db, user.id, "auth.login", "user", user.id, request=request)
@@ -163,7 +165,7 @@ def reset_request(
     # Same response whether or not the account exists (no enumeration); the email is
     # sent after the response so timing doesn't leak it either.
     user = _user_by_email(db, body.email.strip())
-    if user and user.is_active:
+    if user and user.is_active and user.hashed_password:
         link = (
             f"{settings.frontend_url}/reset-password?token={security.reset_token(user)}"
         )
@@ -192,3 +194,73 @@ def reset_confirm(body: ResetConfirm, request: Request, db: Session = Depends(ge
     user.token_version += 1  # single-use link; ends every existing session
     audit.log(db, user.id, "auth.password_reset", "user", user.id, request=request)
     db.commit()
+
+
+# --- Console setup (FR-AUTH-9): Admins joined on WhatsApp get console sign-in details
+# through a one-time link the bot sends them.
+
+
+@router.post("/console-setup/link", response_model=ConsoleSetupLink)
+def console_setup_link(
+    user: User = Depends(current_user), db: Session = Depends(get_db)
+):
+    if not has_console_access(db, user):
+        raise _no_console_access()
+    token = security.console_setup_token(user)
+    return ConsoleSetupLink(
+        url=f"{settings.console_url}/console-setup?token={token}",
+        expires_in_minutes=security.CONSOLE_SETUP_MINUTES,
+    )
+
+
+@router.post("/console-setup/confirm", response_model=Me)
+def console_setup_confirm(
+    body: ConsoleSetupConfirm,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    request.state.channel = "console"
+    try:
+        claims = security.decode(body.token, purpose="console_setup")
+        user = db.get(User, int(claims["sub"]), with_for_update=True)
+    except (jwt.InvalidTokenError, ValueError):
+        user = None
+    if not user or not user.is_active or claims["ver"] != user.token_version:
+        raise HTTPException(
+            400,
+            {
+                "code": "invalid_token",
+                "message": "This link is invalid or has expired. Ask the bot for a new one.",
+            },
+        )
+    if not has_console_access(db, user):
+        raise _no_console_access()
+    email = body.email.lower()
+    taken = db.scalar(
+        select(User.id).where(func.lower(User.email) == email, User.id != user.id)
+    )
+    if taken:
+        raise _email_taken()
+    before = {"email": user.email, "had_password": user.hashed_password is not None}
+    user.email = email
+    user.hashed_password = security.hash_password(body.password)
+    user.token_version += 1  # single-use link; ends other sessions and bot tokens
+    try:
+        with db.begin_nested():  # the pre-check races with uq_users_email_lower
+            db.flush()
+    except IntegrityError:
+        raise _email_taken() from None
+    audit.log(
+        db,
+        user.id,
+        "auth.console_setup",
+        "user",
+        user.id,
+        before,
+        {"email": email},
+        request,
+    )
+    db.commit()
+    security.set_session_cookie(response, user)
+    return me(user)

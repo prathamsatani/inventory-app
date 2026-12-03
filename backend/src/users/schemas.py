@@ -3,8 +3,9 @@ from types import SimpleNamespace
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-from src.auth.models import Role, User
+from src.auth.models import AccountStatus, Role, User
 from src.auth.permissions import effective_permissions
+from src.auth.phone import Phone
 
 # Optional in PATCH bodies, but an explicit null is rejected (columns are NOT NULL).
 Name = Field(None, min_length=1, max_length=50)
@@ -19,12 +20,14 @@ class RoleRef(BaseModel):
 class UserAdmin(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
-    email: str
+    email: str | None  # None: WhatsApp-only member, no console sign-in yet
+    phone_number: str | None
     fname: str
     lname: str
     contact_number: str | None
     region: str | None
-    is_active: bool
+    status: AccountStatus
+    is_active: bool  # status == "active"
     created_at: datetime
     role: RoleRef
 
@@ -65,6 +68,22 @@ class ProfileUpdate(BaseModel):
 
 class AdminUserUpdate(ProfileUpdate):
     email: EmailStr = Field(None, max_length=254)
+    phone_number: Phone = None  # FR-ADM-9
+
+
+class Preferences(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    mute_broadcasts: bool  # FR-NOT-8: cart opened / checked out
+
+
+class JoinRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    fname: str
+    lname: str
+    phone_number: str | None
+    status: AccountStatus
+    requested_at: datetime = Field(validation_alias="created_at")
 
 
 class PasswordChange(BaseModel):

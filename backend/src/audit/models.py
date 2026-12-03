@@ -26,4 +26,5 @@ class AuditLog(Base):
     after: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     ip: Mapped[str | None] = mapped_column(INET)
     request_id: Mapped[str | None] = mapped_column(String(32))
+    channel: Mapped[str | None] = mapped_column(String(10))  # 'console' | 'bot'
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())

@@ -219,3 +219,26 @@ def test_csv_import_reports_inactive_vendor_and_bad_url(client, db, make_user, a
     assert [e["row"] for e in body["errors"]] == [2, 3]
     assert body["errors"][0]["message"] == "vendor: vendor is inactive"
     assert db.scalar(select(Product).where(Product.name == "Stapler")) is None
+
+
+def test_get_one_product_includes_inactive(client, db, make_user, as_user):
+    p = product(db, name="Single widget")
+    as_user(make_user())
+    r = client.get(f"{API}/products/{p.id}")
+    assert r.status_code == 200
+    assert (
+        r.json()["name"] == "Single widget" and r.json()["vendor"]["id"] == p.vendor_id
+    )
+    p.is_active = False
+    db.flush()
+    assert client.get(f"{API}/products/{p.id}").json()["is_active"] is False
+    assert client.get(f"{API}/products/999999").status_code == 404
+
+
+def test_get_one_product_needs_catalog_read(client, db, make_user, as_user):
+    p = product(db)
+    user = as_user(make_user())
+    perm = db.scalar(select(Permission).where(Permission.name == "catalog:read"))
+    user.overrides.append(UserPermissionOverride(permission=perm, allow=False))
+    db.flush()
+    assert client.get(f"{API}/products/{p.id}").status_code == 403

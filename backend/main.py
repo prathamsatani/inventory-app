@@ -15,6 +15,7 @@ from src.auth.router import router as auth_router
 from src.carts.router import router as carts_router
 from src.config import settings
 from src.database import engine
+from src.internal.router import router as internal_router
 from src.notifications.router import router as notifications_router
 from src.products.router import router as products_router
 from src.users.router import router as users_router
@@ -37,6 +38,7 @@ for r in (
     notifications_router,
     analytics_router,
     audit_router,
+    internal_router,
 ):
     app.include_router(r, prefix="/api/v1")
 

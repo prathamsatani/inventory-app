@@ -237,6 +237,20 @@ def list_products(
     return {"items": [product_out(p, v) for p, v in rows], "total": total}
 
 
+@router.get(
+    "/products/{product_id}",
+    response_model=ProductOut,
+    dependencies=[Depends(require("catalog:read"))],
+)
+def get_product(product_id: int, db: Session = Depends(get_db)):
+    """One product, including inactive ones (is_active says so): the bot uses it for
+    confirmation previews (FR-BOT-3)."""
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
+    return product_out(product, _get_vendor(db, product.vendor_id))
+
+
 @router.post(
     "/products", response_model=ProductOut, status_code=status.HTTP_201_CREATED
 )
