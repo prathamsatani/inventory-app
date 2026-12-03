@@ -1,4 +1,10 @@
-"""Password hashing, session/reset JWTs and the session cookie (design 6.3)."""
+"""Password hashing, JWTs and the session cookie (design 6.3; v0.2 design 6.2).
+
+Token kinds, all bound to the user's token_version so revocation is immediate:
+- session: console cookie (or Bearer), 60 min, renewed while in use.
+- channel: bot Bearer token (claim ch="wa"), CHANNEL_TOKEN_MINUTES, never renewed.
+- reset / console_setup: one-time links, 30 min (purpose claim).
+"""
 
 import time
 
@@ -14,6 +20,8 @@ ALGORITHM = "HS256"
 COOKIE = "session"
 RENEW_BELOW_SECONDS = 30 * 60
 RESET_MINUTES = 30
+CONSOLE_SETUP_MINUTES = 30
+CHANNEL_WHATSAPP = "wa"
 
 _hasher = PasswordHash.recommended()  # Argon2id
 # Verified against when the email is unknown, so timing doesn't reveal accounts.
@@ -39,8 +47,8 @@ def invalid(field: str, message: str) -> RequestValidationError:
     )
 
 
-def check_password_not_email(password: str, email: str, field: str = "password"):
-    if password.lower() == email.lower():
+def check_password_not_email(password: str, email: str | None, field: str = "password"):
+    if email and password.lower() == email.lower():
         raise invalid(field, "Password must not be the same as your email.")
 
 
@@ -68,6 +76,21 @@ def reset_token(user) -> str:
     return _encode(
         {"sub": str(user.id), "ver": user.token_version, "purpose": "reset"},
         RESET_MINUTES,
+    )
+
+
+def channel_token(user) -> str:
+    """Short-lived token the bot uses to act as this user (v0.2 design 6.2)."""
+    return _encode(
+        {"sub": str(user.id), "ver": user.token_version, "ch": CHANNEL_WHATSAPP},
+        settings.channel_token_minutes,
+    )
+
+
+def console_setup_token(user) -> str:
+    return _encode(
+        {"sub": str(user.id), "ver": user.token_version, "purpose": "console_setup"},
+        CONSOLE_SETUP_MINUTES,
     )
 
 

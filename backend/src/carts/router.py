@@ -92,6 +92,7 @@ def create_cart(
         f"{user.fname} {user.lname} opened {label(cart)}. Add your items.",
         "cart",
         cart.id,
+        data={"cart": label(cart), "by": f"{user.fname} {user.lname}"},
     )
     db.commit()
     return service.cart_view(db, cart, user)
@@ -306,6 +307,13 @@ def create_request(
         f'{user.fname} {user.lname} requested "{item.req_name}" (x{item.quantity}) in {label(cart)}.',
         "cart",
         cart.id,
+        data={
+            "by": f"{user.fname} {user.lname}",
+            "request": item.req_name,
+            "quantity": item.quantity,
+            "item_id": item.id,
+            "cart": label(cart),
+        },
     )
     db.commit()
     return service.request_out(db, cart, item.id, user)

@@ -13,7 +13,8 @@ def test_seeded_roles_inherit_permissions(make_user):
     superadmin = effective_permissions(make_user("Superadmin"))
     assert "cart:edit_own" in general and "cart:checkout" not in general
     assert general < admin and "catalog:manage" in admin
-    assert admin < superadmin and len(superadmin) == 17
+    assert "user:approve" in admin  # v0.2: Admins approve join requests
+    assert admin < superadmin and len(superadmin) == 18
 
 
 def test_as_user_authenticates_requests(client, make_user, as_user):

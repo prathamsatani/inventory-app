@@ -27,5 +27,6 @@ def log(
             after=after,
             ip=request.client.host if request and request.client else None,
             request_id=getattr(request.state, "request_id", None) if request else None,
+            channel=getattr(request.state, "channel", None) if request else None,
         )
     )

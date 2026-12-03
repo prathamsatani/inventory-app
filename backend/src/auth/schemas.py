@@ -3,13 +3,11 @@ from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 Password = Field(min_length=10, max_length=128)
 
 
-class Register(BaseModel):
+class ConsoleCredentials(BaseModel):
+    """Email + password for console sign-in (set via console setup or the CLI)."""
+
     email: EmailStr = Field(max_length=254)
     password: str = Password
-    fname: str = Field(min_length=1, max_length=50)
-    lname: str = Field(min_length=1, max_length=50)
-    contact_number: str | None = Field(None, max_length=20)
-    region: str | None = Field(None, max_length=50)
 
     @field_validator("password")
     @classmethod
@@ -17,6 +15,15 @@ class Register(BaseModel):
         if v.lower() == str(info.data.get("email", "")).lower():
             raise ValueError("Password must not be the same as your email.")
         return v
+
+
+class ConsoleSetupConfirm(ConsoleCredentials):
+    token: str
+
+
+class ConsoleSetupLink(BaseModel):
+    url: str
+    expires_in_minutes: int
 
 
 class Login(BaseModel):

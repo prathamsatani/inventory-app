@@ -1,7 +1,11 @@
 """Admin CLI.
 
-uv run python -m src.cli create-superadmin --email E --fname F --lname L
-    Password from $SUPERADMIN_PASSWORD, else prompted.
+uv run python -m src.cli create-superadmin --email E --fname F --lname L [--phone P]
+    Password from $SUPERADMIN_PASSWORD, else prompted. --phone (E.164) lets the
+    Superadmin use the WhatsApp bot too.
+uv run python -m src.cli maintenance
+    Nightly: expire join requests pending 14 days (FR-ONB-10) and delete
+    notifications older than 180 days.
 uv run python -m src.cli seed-demo
     Idempotent demo data (refused in production). Every demo user's password is
     demo-password-1.
@@ -11,17 +15,25 @@ import argparse
 import getpass
 import os
 import sys
+from datetime import timedelta
 from decimal import Decimal
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
 
-from src.auth.models import Role, User
-from src.auth.schemas import Register
+from src.audit import service as audit
+from src.auth.models import AccountStatus, Role, User
+from src.auth.phone import normalize_phone
+from src.auth.schemas import ConsoleCredentials
 from src.auth.security import hash_password
 from src.config import settings
 from src.database import SessionLocal
+from src.notifications.models import Notification
 from src.products.models import Product, Vendor
+
+JOIN_REQUEST_TTL = timedelta(days=14)
+NOTIFICATION_RETENTION = timedelta(days=180)
 
 DEMO_PASSWORD = "demo-password-1"
 DEMO_USERS = [
@@ -66,11 +78,19 @@ def _user_exists(db, email: str) -> bool:
     return db.scalar(select(User.id).where(func.lower(User.email) == email)) is not None
 
 
-def create_superadmin(email: str, fname: str, lname: str) -> None:
+def create_superadmin(
+    email: str, fname: str, lname: str, phone: str | None = None
+) -> None:
+    if not (1 <= len(fname) <= 50 and 1 <= len(lname) <= 50):
+        sys.exit("fname and lname must be 1-50 characters.")
+    try:
+        phone = normalize_phone(phone) if phone else None
+    except ValueError as e:
+        sys.exit(f"phone: {e}")
     password = os.environ.get("SUPERADMIN_PASSWORD") or getpass.getpass("Password: ")
     try:
-        # Same rules as self-registration (length, not equal to email, field sizes).
-        body = Register(email=email, password=password, fname=fname, lname=lname)
+        # Same rules as console setup (length, not equal to email).
+        body = ConsoleCredentials(email=email, password=password)
     except ValidationError as e:
         # Not str(e): that would echo the password back.
         sys.exit("; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
@@ -78,17 +98,60 @@ def create_superadmin(email: str, fname: str, lname: str) -> None:
         email = body.email.lower()
         if _user_exists(db, email):
             sys.exit(f"A user with email {email} already exists.")
+        if phone and db.scalar(select(User.id).where(User.phone_number == phone)):
+            sys.exit(f"A user with phone {phone} already exists.")
         db.add(
             User(
                 email=email,
-                fname=body.fname,
-                lname=body.lname,
+                phone_number=phone,
+                fname=fname,
+                lname=lname,
                 hashed_password=hash_password(body.password),
                 role=_role(db, "Superadmin"),
             )
         )
         db.commit()
-    print(f"Created Superadmin {email}")
+    print(f"Created Superadmin {email}" + (f" ({phone})" if phone else ""))
+
+
+def run_maintenance(db: Session) -> tuple[int, int]:
+    """Returns (expired join requests, deleted notifications). Caller commits."""
+    cutoff = func.now() - JOIN_REQUEST_TTL
+    stale = list(
+        db.scalars(
+            select(User)
+            .where(User.status == AccountStatus.pending, User.created_at < cutoff)
+            .with_for_update(skip_locked=True)  # an Admin may be deciding right now
+        )
+    )
+    for user in stale:
+        audit.log(
+            db,
+            None,
+            "member.join_expired",
+            "user",
+            user.id,
+            before={
+                "phone_number": user.phone_number,
+                "fname": user.fname,
+                "lname": user.lname,
+            },
+        )
+        db.execute(delete(Notification).where(Notification.user_id == user.id))
+        db.delete(user)
+    deleted = db.execute(
+        delete(Notification).where(
+            Notification.created_at < func.now() - NOTIFICATION_RETENTION
+        )
+    ).rowcount
+    return len(stale), deleted
+
+
+def maintenance() -> None:
+    with SessionLocal() as db:
+        expired, deleted = run_maintenance(db)
+        db.commit()
+    print(f"Expired {expired} join request(s); deleted {deleted} old notification(s).")
 
 
 def seed_demo() -> None:
@@ -141,10 +204,14 @@ def main(argv: list[str] | None = None) -> None:
     sa.add_argument("--email", required=True)
     sa.add_argument("--fname", required=True)
     sa.add_argument("--lname", required=True)
+    sa.add_argument("--phone", help="WhatsApp number in E.164 form, e.g. +15551234567")
+    sub.add_parser("maintenance", help="nightly clean-up (run from cron)")
     sub.add_parser("seed-demo", help="load idempotent demo users and catalog")
     args = parser.parse_args(argv)
     if args.command == "create-superadmin":
-        create_superadmin(args.email, args.fname, args.lname)
+        create_superadmin(args.email, args.fname, args.lname, args.phone)
+    elif args.command == "maintenance":
+        maintenance()
     else:
         seed_demo()
 

@@ -25,7 +25,10 @@ def test_submit_request_scores_details_and_notifies_resolvers(
     assert req["detail_score"] == 2 and req["can_edit"] is True
     assert req["req_estimated_price"] == "3.50" and req["req_description"] is None
     assert _request(client, cart_id).json()["detail_score"] == 0
-    assert len(notes(db, admin.id, "request.submitted")) == 2
+    first = notes(db, admin.id, "request.submitted")
+    assert len(first) == 2
+    assert {n.data["item_id"] for n in first} >= {req["id"]}
+    assert all(n.data["request"] and n.data["quantity"] for n in first)
 
 
 def test_pending_requests_are_listed_but_excluded_from_totals(

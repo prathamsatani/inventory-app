@@ -1,4 +1,9 @@
-from src.auth.models import User
+from types import SimpleNamespace
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from src.auth.models import Role, User
 
 
 def effective_permissions(user: User) -> set[str]:
@@ -29,3 +34,13 @@ def effective_permissions(user: User) -> set[str]:
 
 def has_permission(user: User, permission: str) -> bool:
     return permission in effective_permissions(user)
+
+
+BASE_ROLE = "General User"
+
+
+def has_console_access(db: Session, user: User) -> bool:
+    """FR-AUTH-3: the console is for users with any permission beyond General User's."""
+    base = db.scalar(select(Role).where(Role.name == BASE_ROLE))
+    base_perms = effective_permissions(SimpleNamespace(role=base, overrides=[]))
+    return bool(effective_permissions(user) - base_perms)

@@ -82,7 +82,8 @@ def test_admin_creates_cart_and_everyone_is_notified(client, db, make_user, as_u
     assert body["status"] == "open" and body["title"] == "Oct"
     assert body["target_date"] == "2026-10-20"
     assert body["totals"] == {"items": 0, "estimated_cost": "0.00"}
-    assert len(notes(db, general.id, "cart.created")) == 1
+    (note,) = notes(db, general.id, "cart.created")
+    assert note.data["cart"] and note.data["by"]
 
 
 def test_second_open_cart_is_rejected(client, make_user, as_user):
@@ -217,7 +218,8 @@ def test_admin_edit_notifies_owner_and_audits(client, db, make_user, as_user):
     (row,) = audits(db, "item.changed_by_admin", item_id)
     assert row.actor_id == admin.id
     assert row.before == {"quantity": 2} and row.after == {"quantity": 5}
-    assert len(notes(db, owner.id, "item.changed_by_admin")) == 1
+    (note,) = notes(db, owner.id, "item.changed_by_admin")
+    assert note.data["product"] == p.name and "2" in note.data["change"]
 
     assert client.delete(url).status_code == 204
     assert audits(db, "item.removed_by_admin", item_id)

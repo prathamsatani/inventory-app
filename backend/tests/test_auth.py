@@ -24,8 +24,9 @@ def api(client):
 
 @pytest.fixture
 def member(make_user):
+    # Admin: since v0.2 only users with an Admin-level permission use the console.
     return make_user(
-        email="member@example.org", hashed_password=security.hash_password(PW)
+        "Admin", email="member@example.org", hashed_password=security.hash_password(PW)
     )
 
 
@@ -44,50 +45,31 @@ def _me(api, token):
     return api.get("/api/v1/users/me", headers={"Authorization": f"Bearer {token}"})
 
 
-def test_register_creates_general_user_and_sets_cookie(api):
+def test_register_route_is_gone(api):
+    # v0.2 FR-AUTH-1: members join on WhatsApp; there is no web sign-up.
     r = api.post(
         "/api/v1/auth/register",
-        json={"email": "New@Example.org", "password": PW, "fname": "N", "lname": "U"},
+        json={"email": "new@example.org", "password": PW, "fname": "N", "lname": "U"},
     )
-    assert r.status_code == 201
-    body = r.json()
-    assert body["email"] == "new@example.org"
-    assert body["role"]["name"] == "General User"
-    assert "cart:edit_own" in body["permissions"]
-    assert "httponly" in r.headers["set-cookie"].lower()
-    assert "samesite=lax" in r.headers["set-cookie"].lower()
-    assert api.get("/api/v1/users/me").json()["id"] == body["id"]
+    assert r.status_code in (404, 405)
 
 
-def test_register_rejects_taken_email_case_insensitively(api, member):
-    r = api.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "MEMBER@example.org",
-            "password": PW,
-            "fname": "A",
-            "lname": "B",
-        },
-    )
-    assert r.status_code == 409
-    assert r.json()["error"]["code"] == "email_taken"
+def test_general_user_console_login_is_refused_without_a_cookie(api, db, make_user):
+    make_user(email="plain@example.org", hashed_password=security.hash_password(PW))
+    r = _login(api, email="plain@example.org")
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "no_console_access"
+    assert "set-cookie" not in r.headers
+    # Right password: not a failed login, so it can't lock the account.
+    failed = db.scalars(
+        select(AuditLog).where(AuditLog.action == "auth.login_failed")
+    ).all()
+    assert failed == []
 
 
-@pytest.mark.parametrize(
-    "password", ["short", "x" * 129, "same@example.org", "SAME@example.org"]
-)
-def test_register_enforces_password_policy(api, password):
-    r = api.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "same@example.org",
-            "password": password,
-            "fname": "A",
-            "lname": "B",
-        },
-    )
-    assert r.status_code == 422
-    assert "password" in r.json()["error"]["fields"]
+def test_bot_only_member_without_password_cannot_log_in(api, make_user):
+    make_user("Admin", email="nopw@example.org", hashed_password=None)
+    assert _login(api, email="nopw@example.org").status_code == 401
 
 
 def test_login_sets_cookie_and_audits(api, db, member):
@@ -288,20 +270,3 @@ def test_frontend_origin_and_safe_methods_pass(api, member):
     assert ok.status_code == 200
     r = api.get("/api/v1/users/me", headers={"Origin": "https://evil.example"})
     assert r.status_code == 200
-
-
-def test_register_race_on_email_is_409(api, member, monkeypatch):
-    from src.auth import router
-
-    monkeypatch.setattr(router, "_user_by_email", lambda db, email: None)
-    r = api.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "member@example.org",
-            "password": PW,
-            "fname": "A",
-            "lname": "B",
-        },
-    )
-    assert r.status_code == 409
-    assert r.json()["error"]["code"] == "email_taken"

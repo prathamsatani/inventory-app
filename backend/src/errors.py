@@ -3,6 +3,7 @@
 
 Routes keep raising HTTPException. For a specific code, pass a dict detail:
     raise HTTPException(status.HTTP_409_CONFLICT, {"code": "cart_closed", "message": "..."})
+Any other keys in the dict are added to the error object (e.g. not_pending's decided_by).
 """
 
 import logging
@@ -17,17 +18,22 @@ from starlette.exceptions import HTTPException
 log = logging.getLogger("api.error")
 
 
-def _body(code: str, message: str, fields: dict | None = None) -> dict:
-    return {"error": {"code": code, "message": message, "fields": fields}}
+def _body(code: str, message: str, fields: dict | None = None, **extra) -> dict:
+    return {"error": {"code": code, "message": message, "fields": fields, **extra}}
 
 
 async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    extra = {}
     if isinstance(exc.detail, dict):
-        code, message = exc.detail["code"], exc.detail["message"]
+        extra = dict(exc.detail)
+        code, message = extra.pop("code"), extra.pop("message")
+        extra.pop("fields", None)
     else:
         code = HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
         message = str(exc.detail)
-    return JSONResponse(_body(code, message), exc.status_code, headers=exc.headers)
+    return JSONResponse(
+        _body(code, message, **extra), exc.status_code, headers=exc.headers
+    )
 
 
 async def _validation_error(
