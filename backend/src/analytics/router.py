@@ -6,10 +6,10 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
 
 from src.analytics import queries
 from src.auth.dependencies import get_db, require
+from src.db import Session
 from src.schemas import UserRef, csv_cell
 
 router = APIRouter(

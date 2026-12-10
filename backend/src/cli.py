@@ -129,7 +129,9 @@ def run_maintenance(db: Session) -> int:
     cutoff = now() - JOIN_REQUEST_TTL
     expired = 0
     for user in [
-        u for u in db.all(User) if u.status == AccountStatus.pending and u.created_at < cutoff
+        u
+        for u in db.all(User)
+        if u.status == AccountStatus.pending and u.created_at < cutoff
     ]:
         audit.log(
             db,

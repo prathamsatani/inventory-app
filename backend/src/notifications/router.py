@@ -11,7 +11,9 @@ router = APIRouter(tags=["notifications"])
 
 
 def _unread(db: Session, user: User) -> list[Notification]:
-    return [n for n in db.all(Notification, user.id, newest_first=True) if not n.read_at]
+    return [
+        n for n in db.all(Notification, user.id, newest_first=True) if not n.read_at
+    ]
 
 
 @router.get("/notifications", response_model=Page[NotificationOut])
@@ -23,7 +25,11 @@ def list_notifications(
     db: Session = Depends(get_db),
 ):
     # Newest first: ids grow with created_at.
-    items = _unread(db, user) if unread else db.all(Notification, user.id, newest_first=True)
+    items = (
+        _unread(db, user)
+        if unread
+        else db.all(Notification, user.id, newest_first=True)
+    )
     return {"items": items[offset : offset + limit], "total": len(items)}
 
 

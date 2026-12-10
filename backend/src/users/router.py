@@ -2,6 +2,7 @@
 (FR-AUTH-4, FR-ADM-1..9, FR-ONB-4..8, FR-NOT-8)."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+
 from src.audit import service as audit
 from src.auth import security
 from src.auth.dependencies import current_user, get_db, require

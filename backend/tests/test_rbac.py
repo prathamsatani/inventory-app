@@ -4,8 +4,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from src.audit.models import AuditLog
-from src.auth.models import Role
 from tests.helpers import audit_row, audit_rows, role_id
 
 

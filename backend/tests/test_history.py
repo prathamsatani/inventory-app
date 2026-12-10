@@ -5,8 +5,6 @@ from datetime import UTC, datetime, timedelta
 from test_carts import API, add, new_cart, product, vendor
 
 
-
-
 def _ordered_cart(client, as_user, admin, items, title=None):
     """items: [(user, product, qty)]. Returns the ordered cart id."""
     cart_id = new_cart(client, as_user, admin, title=title)

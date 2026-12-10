@@ -185,7 +185,10 @@ def test_vendor_notes_only_on_ordered_carts(client, db, make_user, as_user):
 def _cart_with_line(client, db, make_user, as_user):
     admin = make_user("Admin")
     cart_id = new_cart(client, as_user, admin)
-    p1, p2 = product(db, price="1.00", name="First"), product(db, price="2.00", name="Second")
+    p1, p2 = (
+        product(db, price="1.00", name="First"),
+        product(db, price="2.00", name="Second"),
+    )
     add(client, cart_id, p1.id, 1)
     return admin, cart_id, p2
 
@@ -200,14 +203,20 @@ def test_insert_committed_before_checkout_commits_is_in_the_snapshot(
         if not calls:
             calls.append(1)
             other = Session()
-            other.add(CartItem(cart_id=cart_id, user_id=admin.id, product_id=p2.id, quantity=5))
+            other.add(
+                CartItem(
+                    cart_id=cart_id, user_id=admin.id, product_id=p2.id, quantity=5
+                )
+            )
             other.commit()
         return real_log(*args, **kwargs)
 
     monkeypatch.setattr(service, "log", log_then_insert)
     r = _checkout(client, cart_id)
     assert r.status_code == 200
-    lines = {line["product_id"]: line for v in r.json()["vendors"] for line in v["lines"]}
+    lines = {
+        line["product_id"]: line for v in r.json()["vendors"] for line in v["lines"]
+    }
     assert lines[p2.id]["quantity"] == 5 and lines[p2.id]["unit_price"] == "2.00"
     assert None not in [i.snap_unit_price for i in Session().all(CartItem, cart_id)]
 

@@ -6,14 +6,13 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src import errors
+from src import db, errors
 from src.analytics.router import router as analytics_router
 from src.audit.router import router as audit_router
 from src.auth import security
 from src.auth.router import router as auth_router
 from src.carts.router import router as carts_router
 from src.config import settings
-from src import db
 from src.internal.router import router as internal_router
 from src.notifications.router import router as notifications_router
 from src.products.router import router as products_router

@@ -4,11 +4,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from src.audit.models import AuditLog
 from src.auth import security
 from src.auth.dependencies import current_user
-
-from tests.helpers import audit_row, audit_rows, role_id
+from tests.helpers import audit_row
 
 PW = "correct-horse-battery"
 
