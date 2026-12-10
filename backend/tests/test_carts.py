@@ -7,11 +7,10 @@ Tables are never assumed empty (test_checkout's concurrency test commits data).
 from decimal import Decimal
 from itertools import count
 
-from sqlalchemy import select
-
-from src.audit.models import AuditLog
+from src.db import Session
 from src.notifications.models import Notification
 from src.products.models import Product, Vendor
+from tests.helpers import audit_rows
 
 API = "/api/v1"
 _n = count(1)
@@ -20,7 +19,7 @@ _n = count(1)
 def vendor(db, name=None, **kw) -> Vendor:
     v = Vendor(name=name or f"Vendor {next(_n)}", **kw)
     db.add(v)
-    db.flush()
+    db.commit()
     return v
 
 
@@ -32,7 +31,7 @@ def product(db, price="6.15", name=None, v=None, **kw) -> Product:
         **kw,
     )
     db.add(p)
-    db.flush()
+    db.commit()
     return p
 
 
@@ -51,18 +50,12 @@ def add(client, cart_id, product_id, quantity=1):
 
 
 def notes(db, user_id, type_):
-    return db.scalars(
-        select(Notification).where(
-            Notification.user_id == user_id, Notification.type == type_
-        )
-    ).all()
+    return [n for n in Session().all(Notification, user_id) if n.type == type_]
 
 
 def audits(db, action, entity_id=None):
-    q = select(AuditLog).where(AuditLog.action == action)
-    if entity_id is not None:
-        q = q.where(AuditLog.entity_id == entity_id)
-    return db.scalars(q).all()
+    rows = audit_rows(action=action)
+    return [r for r in rows if entity_id is None or r.entity_id == entity_id]
 
 
 # --- create / current ----------------------------------------------------------------
@@ -116,7 +109,7 @@ def test_current_cart_etag_304_and_changes(client, db, make_user, as_user):
     assert changed.status_code == 200 and changed.headers["ETag"] != etag
 
     p.price = Decimal("9.99")  # live price change is visible, so the tag moves
-    db.flush()
+    db.commit()
     repriced = client.get(
         f"{API}/carts/current", headers={"If-None-Match": changed.headers["ETag"]}
     )

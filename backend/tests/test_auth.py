@@ -5,12 +5,12 @@ import time
 import jwt
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from main import app
 from src.audit.models import AuditLog
 from src.auth import security
 from src.config import settings
+from tests.helpers import audit_row, audit_rows, role_id
 
 PW = "correct-horse-battery"
 
@@ -61,10 +61,7 @@ def test_general_user_console_login_is_refused_without_a_cookie(api, db, make_us
     assert r.json()["error"]["code"] == "no_console_access"
     assert "set-cookie" not in r.headers
     # Right password: not a failed login, so it can't lock the account.
-    failed = db.scalars(
-        select(AuditLog).where(AuditLog.action == "auth.login_failed")
-    ).all()
-    assert failed == []
+    assert audit_rows(action="auth.login_failed") == []
 
 
 def test_bot_only_member_without_password_cannot_log_in(api, make_user):
@@ -78,9 +75,7 @@ def test_login_sets_cookie_and_audits(api, db, member):
     assert r.json()["id"] == member.id
     assert security.COOKIE in r.cookies
     assert api.get("/api/v1/users/me").status_code == 200
-    assert db.scalar(select(AuditLog.action).where(AuditLog.actor_id == member.id)) == (
-        "auth.login"
-    )
+    assert audit_row(actor_id=member.id).action == "auth.login"
 
 
 def test_login_failure_is_generic_and_audited(api, db, member):
@@ -88,9 +83,7 @@ def test_login_failure_is_generic_and_audited(api, db, member):
         r = _login(api, email=email, password="wrong-password")
         assert r.status_code == 401
         assert r.json()["error"]["code"] == "invalid_credentials"
-    failed = db.scalars(
-        select(AuditLog.after).where(AuditLog.action == "auth.login_failed")
-    ).all()
+    failed = [r.after for r in audit_rows(action="auth.login_failed")]
     assert {a["email"] for a in failed} == {"member@example.org", "nobody@example.org"}
 
 

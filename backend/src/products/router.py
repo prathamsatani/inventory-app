@@ -1,6 +1,5 @@
 import csv
 import io
-from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import (
@@ -14,14 +13,12 @@ from fastapi import (
     status,
 )
 from pydantic import ValidationError
-from sqlalchemy import Select, func, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
 from src.audit.service import log
 from src.auth.dependencies import current_user, get_db, require
 from src.auth.models import User
 from src.auth.permissions import has_permission
+from src.db import MAX_TRANSACTION, Session, UniqueViolation
 from src.products.models import Product, Vendor
 from src.products.schemas import (
     ImportResult,
@@ -63,22 +60,28 @@ catalog_manage_or_request_resolve = require_any("catalog:manage", "request:resol
 catalog_manage = require("catalog:manage")
 
 
-def paginate(db: Session, q: Select, limit: int, offset: int):
-    """(rows, total) for the `{items, total}` list convention."""
-    total = db.scalar(select(func.count()).select_from(q.subquery()))
-    return db.execute(q.limit(limit).offset(offset)).all(), total
+def paginate(rows: list, limit: int, offset: int):
+    """(page, total) for the `{items, total}` list convention."""
+    return rows[offset : offset + limit], len(rows)
 
 
-@contextmanager
-def unique_or_409(db: Session, message: str):
-    """Run writes in a savepoint; a unique-index violation becomes 409 `conflict`."""
+def commit_or_409(db: Session, message: str) -> None:
+    """Commit; a unique-marker clash (a race the pre-check missed) becomes 409."""
     try:
-        with db.begin_nested():
-            yield
-    except IntegrityError as e:
-        if getattr(e.orig, "pgcode", None) != "23505":
-            raise
+        db.commit()
+    except UniqueViolation:
         raise HTTPException(status.HTTP_409_CONFLICT, message) from None
+
+
+def _vendor_taken(db: Session, name: str, vendor_id: int | None = None) -> bool:
+    return any(v.name.lower() == name.lower() and v.id != vendor_id for v in db.all(Vendor))
+
+
+def _product_taken(db: Session, p: Product) -> bool:
+    return any(
+        o.vendor_id == p.vendor_id and o.name.lower() == p.name.lower() and o is not p
+        for o in db.all(Product)
+    )
 
 
 def product_out(p: Product, v: Vendor) -> ProductOut:
@@ -106,9 +109,9 @@ def _get_vendor(db: Session, vendor_id: int) -> Vendor:
 
 
 def create_vendor(db: Session, data: VendorIn, actor: User, request: Request) -> Vendor:
-    vendor = Vendor(**data.model_dump())
-    with unique_or_409(db, VENDOR_TAKEN):
-        db.add(vendor)
+    if _vendor_taken(db, data.name):
+        raise HTTPException(status.HTTP_409_CONFLICT, VENDOR_TAKEN)
+    vendor = db.add(Vendor(**data.model_dump()))
     log(
         db,
         actor.id,
@@ -132,8 +135,9 @@ def create_product(
             {"code": "vendor_inactive", "message": "That vendor is inactive."},
         )
     product = Product(**data.model_dump())
-    with unique_or_409(db, PRODUCT_TAKEN):
-        db.add(product)
+    if _product_taken(db, product):
+        raise HTTPException(status.HTTP_409_CONFLICT, PRODUCT_TAKEN)
+    db.add(product)
     log(
         db,
         actor.id,
@@ -160,11 +164,12 @@ def list_vendors(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    q = select(Vendor).order_by(func.lower(Vendor.name))
-    if not include_inactive:
-        q = q.where(Vendor.is_active)
-    rows, total = paginate(db, q, limit, offset)
-    return {"items": [r[0] for r in rows], "total": total}
+    vendors = sorted(
+        (v for v in db.all(Vendor) if include_inactive or v.is_active),
+        key=lambda v: v.name.lower(),
+    )
+    items, total = paginate(vendors, limit, offset)
+    return {"items": items, "total": total}
 
 
 @router.post("/vendors", response_model=VendorOut, status_code=status.HTTP_201_CREATED)
@@ -175,7 +180,7 @@ def post_vendor(
     db: Session = Depends(get_db),
 ):
     vendor = create_vendor(db, data, user, request)
-    db.commit()
+    commit_or_409(db, VENDOR_TAKEN)
     return vendor
 
 
@@ -189,9 +194,11 @@ def patch_vendor(
 ):
     vendor = _get_vendor(db, vendor_id)
     before = _vendor_json(vendor)
-    with unique_or_409(db, VENDOR_TAKEN):
-        for k, v in data.model_dump(exclude_unset=True).items():
-            setattr(vendor, k, v)
+    changes = data.model_dump(exclude_unset=True)
+    if "name" in changes and _vendor_taken(db, changes["name"], vendor.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, VENDOR_TAKEN)
+    for k, v in changes.items():
+        setattr(vendor, k, v)
     log(
         db,
         user.id,
@@ -202,7 +209,7 @@ def patch_vendor(
         after=_vendor_json(vendor),
         request=request,
     )
-    db.commit()
+    commit_or_409(db, VENDOR_TAKEN)
     return vendor
 
 
@@ -222,19 +229,20 @@ def list_products(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    stmt = (
-        select(Product, Vendor)
-        .join(Vendor, Vendor.id == Product.vendor_id)
-        .order_by(func.lower(Product.name), Product.id)
+    vendors = {v.id: v for v in db.all(Vendor)}
+    needle = q.casefold() if q else None
+    rows = sorted(
+        (
+            (p, vendors[p.vendor_id])
+            for p in db.all(Product)
+            if (not needle or needle in p.name.casefold())
+            and (vendor_id is None or p.vendor_id == vendor_id)
+            and (include_inactive or (p.is_active and vendors[p.vendor_id].is_active))
+        ),
+        key=lambda pv: (pv[0].name.lower(), pv[0].id),
     )
-    if q:
-        stmt = stmt.where(Product.name.icontains(q, autoescape=True))
-    if vendor_id is not None:
-        stmt = stmt.where(Product.vendor_id == vendor_id)
-    if not include_inactive:
-        stmt = stmt.where(Product.is_active, Vendor.is_active)
-    rows, total = paginate(db, stmt, limit, offset)
-    return {"items": [product_out(p, v) for p, v in rows], "total": total}
+    page, total = paginate(rows, limit, offset)
+    return {"items": [product_out(p, v) for p, v in page], "total": total}
 
 
 @router.get(
@@ -261,7 +269,7 @@ def post_product(
     db: Session = Depends(get_db),
 ):
     product, vendor = create_product(db, data, user, request)
-    db.commit()
+    commit_or_409(db, PRODUCT_TAKEN)
     return product_out(product, vendor)
 
 
@@ -286,9 +294,11 @@ def patch_product(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             {"code": "vendor_inactive", "message": "That vendor is inactive."},
         )
-    with unique_or_409(db, PRODUCT_TAKEN):
-        for k, v in changes.items():
-            setattr(product, k, v)
+    for k, v in changes.items():
+        setattr(product, k, v)
+    if _product_taken(db, product):
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, PRODUCT_TAKEN)
     after = product_out(product, vendor)
     log(
         db,
@@ -300,7 +310,7 @@ def patch_product(
         after=after.model_dump(mode="json"),
         request=request,
     )
-    db.commit()
+    commit_or_409(db, PRODUCT_TAKEN)
     return after
 
 
@@ -318,6 +328,8 @@ def import_products(
 
     Valid rows are applied, invalid rows are reported (row = CSV line, header is 1).
     Blank optional cells leave an existing product's value unchanged.
+    Writes commit in batches (a transaction holds at most 100), so a failure part
+    way leaves the earlier batches applied; importing the file again is safe.
     """
     try:
         text = file.file.read().decode("utf-8-sig")
@@ -335,8 +347,9 @@ def import_products(
     reader.fieldnames = [(h or "").strip().lower() for h in reader.fieldnames]
 
     # ponytail: whole catalog in memory; fine for thousands of products.
-    vendors = {v.name.lower(): v for v in db.scalars(select(Vendor))}
-    products = {(p.vendor_id, p.name.lower()): p for p in db.scalars(select(Product))}
+    vendors = {v.name.lower(): v for v in db.all(Vendor)}
+    products = {(p.vendor_id, p.name.lower()): p for p in db.all(Product)}
+    pending = 0  # writes since the last commit
     created = updated = vendors_created = 0
     errors = []
     for line, raw in enumerate(reader, start=2):
@@ -350,10 +363,9 @@ def import_products(
             continue
         vendor = vendors.get(row.vendor.lower())
         if vendor is None:
-            vendor = vendors[row.vendor.lower()] = Vendor(name=row.vendor)
-            db.add(vendor)
-            db.flush()
+            vendor = vendors[row.vendor.lower()] = db.add(Vendor(name=row.vendor))
             vendors_created += 1
+            pending += 2  # item + unique marker
         elif not vendor.is_active:
             errors.append({"row": line, "message": "vendor: vendor is inactive"})
             continue
@@ -365,11 +377,16 @@ def import_products(
             )
             db.add(product)
             created += 1
+            pending += 2
         else:
             for k, v in fields.items():
                 if v is not None:
                     setattr(product, k, v)
             updated += 1
+            pending += 1
+        if pending >= MAX_TRANSACTION - 4:  # leave room for the audit row
+            db.commit()
+            pending = 0
     summary = {"created": created, "updated": updated, "errors": errors}
     log(
         db,

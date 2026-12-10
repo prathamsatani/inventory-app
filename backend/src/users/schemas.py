@@ -124,8 +124,8 @@ def detail(user: User) -> UserDetail:
     return UserDetail(
         **me(user).model_dump(),
         overrides=[
-            OverrideOut(permission=o.permission.name, allow=o.allow)
-            for o in user.overrides
+            OverrideOut(permission=name, allow=allow)
+            for name, allow in user.overrides.items()
         ],
     )
 
@@ -135,8 +135,8 @@ def role_out(role: Role) -> RoleOut:
         id=role.id,
         name=role.name,
         parent_id=role.parent_id,
-        permissions=sorted(p.name for p in role.permissions),
+        permissions=sorted(role.permissions),
         effective_permissions=sorted(
-            effective_permissions(SimpleNamespace(role=role, overrides=[]))
+            effective_permissions(SimpleNamespace(role=role, overrides={}))
         ),
     )

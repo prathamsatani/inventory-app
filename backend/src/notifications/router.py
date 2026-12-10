@@ -1,14 +1,17 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
-from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
 
 from src.auth.dependencies import current_user, get_db
 from src.auth.models import User
+from src.db import MAX_TRANSACTION, Conflict, Session, now
 from src.notifications.models import Notification
 from src.notifications.schemas import NotificationOut, UnreadCount
 from src.schemas import Page
 
 router = APIRouter(tags=["notifications"])
+
+
+def _unread(db: Session, user: User) -> list[Notification]:
+    return [n for n in db.all(Notification, user.id, newest_first=True) if not n.read_at]
 
 
 @router.get("/notifications", response_model=Page[NotificationOut])
@@ -19,16 +22,9 @@ def list_notifications(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    q = select(Notification).where(Notification.user_id == user.id)
-    if unread:
-        q = q.where(Notification.read_at.is_(None))
-    total = db.scalar(select(func.count()).select_from(q.subquery()))
-    items = db.scalars(
-        q.order_by(Notification.created_at.desc(), Notification.id.desc())
-        .limit(limit)
-        .offset(offset)
-    ).all()
-    return {"items": items, "total": total}
+    # Newest first: ids grow with created_at.
+    items = _unread(db, user) if unread else db.all(Notification, user.id, newest_first=True)
+    return {"items": items[offset : offset + limit], "total": len(items)}
 
 
 @router.get("/notifications/unread-count", response_model=UnreadCount)
@@ -38,11 +34,7 @@ def unread_count(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    count = db.scalar(
-        select(func.count()).where(
-            Notification.user_id == user.id, Notification.read_at.is_(None)
-        )
-    )
+    count = len(_unread(db, user))
     # The body is just the count, so the count is the version.
     headers = {"ETag": f'"unread-{count}"', "Cache-Control": "no-cache"}
     if if_none_match and headers["ETag"] in if_none_match:
@@ -51,14 +43,31 @@ def unread_count(
     return {"count": count}
 
 
+def _mark_read(db: Session, user: User, notification_id: int | None) -> int:
+    """Mark one (or every unread) notification read; returns how many matched.
+    The bot may update the same rows' delivery state meanwhile: retry once."""
+    for attempt in range(2):
+        rows = (
+            [n for n in [db.get(Notification, notification_id, user.id)] if n]
+            if notification_id is not None
+            else _unread(db, user)
+        )
+        try:
+            for i, n in enumerate(rows, 1):
+                n.read_at = n.read_at or now()
+                if i % MAX_TRANSACTION == 0:
+                    db.commit()
+            db.commit()
+            return len(rows)
+        except Conflict:
+            if attempt:
+                raise
+    return 0
+
+
 @router.post("/notifications/read-all", status_code=status.HTTP_204_NO_CONTENT)
 def read_all(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    db.execute(
-        update(Notification)
-        .where(Notification.user_id == user.id, Notification.read_at.is_(None))
-        .values(read_at=func.now())
-    )
-    db.commit()
+    _mark_read(db, user, None)
 
 
 @router.post(
@@ -69,11 +78,5 @@ def read_one(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    result = db.execute(
-        update(Notification)
-        .where(Notification.id == notification_id, Notification.user_id == user.id)
-        .values(read_at=func.coalesce(Notification.read_at, func.now()))
-    )
-    if result.rowcount == 0:
+    if not _mark_read(db, user, notification_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Notification not found.")
-    db.commit()

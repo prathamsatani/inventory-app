@@ -2,11 +2,11 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from main import app
 from src.audit.models import AuditLog
 from src.auth.models import Role
+from tests.helpers import audit_row, audit_rows, role_id
 
 
 @pytest.fixture
@@ -16,7 +16,7 @@ def api(client):
 
 
 def _role_id(db, name):
-    return db.scalar(select(Role.id).where(Role.name == name))
+    return role_id(name)
 
 
 @pytest.mark.parametrize("role", ["General User", "Admin"])
@@ -48,7 +48,7 @@ def test_superadmin_changes_role_and_it_is_audited(api, db, make_user, as_user):
     assert r.status_code == 200
     assert r.json()["role"]["name"] == "Admin"
     assert "cart:checkout" in r.json()["permissions"]
-    row = db.scalar(select(AuditLog).where(AuditLog.action == "user.role_changed"))
+    row = audit_row(action="user.role_changed")
     assert row.actor_id == actor.id and row.entity_id == target.id
     assert row.before["role"] == "General User" and row.after["role"] == "Admin"
 
@@ -133,7 +133,7 @@ def test_role_edit_ok_while_an_override_holder_keeps_rbac_manage(
     as_user(make_user("Superadmin"))
     api.put(f"/api/v1/users/{actor.id}/overrides/rbac:manage", json={"allow": True})
     as_user(actor)
-    sa = db.scalar(select(Role.id).where(Role.name == "Superadmin"))
+    sa = role_id("Superadmin")
     r = api.patch(f"/api/v1/roles/{sa}", json={"permissions": ["audit:read"]})
     assert r.status_code == 200
 
@@ -170,8 +170,8 @@ def test_create_and_edit_role(api, db, make_user, as_user):
     )
     assert r.json()["name"] == "Purchaser" and r.json()["parent_id"] is None
     assert r.json()["effective_permissions"] == ["cart:checkout"]
-    actions = db.scalars(select(AuditLog.action).where(AuditLog.entity_type == "role"))
-    assert list(actions) == ["role.updated", "role.updated"]
+    actions = [r.action for r in audit_rows(entity_type="role")]
+    assert actions == ["role.updated", "role.updated"]
 
 
 def test_role_validation(api, db, make_user, as_user):

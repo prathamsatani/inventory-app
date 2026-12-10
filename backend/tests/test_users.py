@@ -2,13 +2,13 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from main import app
 from src.audit.models import AuditLog
 from src.auth import security
 from src.auth.dependencies import current_user
-from src.auth.models import Permission, UserPermissionOverride
+
+from tests.helpers import audit_row, audit_rows, role_id
 
 PW = "correct-horse-battery"
 
@@ -38,7 +38,7 @@ def test_patch_me_updates_profile_and_audits(api, db, make_user, as_user):
     r = api.patch("/api/v1/users/me", json={"fname": "Ada", "region": None})
     assert r.status_code == 200
     assert r.json()["fname"] == "Ada"
-    row = db.scalar(select(AuditLog).where(AuditLog.action == "user.updated"))
+    row = audit_row(action="user.updated")
     assert row.entity_id == user.id and row.after == {"fname": "Ada"}
 
 
@@ -184,9 +184,8 @@ def test_deactivating_last_superadmin_is_refused(api, db, make_user, as_user):
     only = make_user("Superadmin")
     # An Admin granted user:manage (but not rbac:manage) tries to lock everyone out.
     admin = make_user("Admin")
-    perm = db.scalar(select(Permission).where(Permission.name == "user:manage"))
-    admin.overrides.append(UserPermissionOverride(permission=perm, allow=True))
-    db.flush()
+    admin.overrides["user:manage"] = True
+    db.commit()
     as_user(admin)
     r = api.post(f"/api/v1/users/{only.id}/deactivate")
     assert r.status_code == 409

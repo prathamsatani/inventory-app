@@ -3,15 +3,13 @@
 from decimal import Decimal
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
 from src.audit.service import log
 from src.auth.models import User
 from src.auth.permissions import has_permission
 from src.carts import schemas as s
 from src.carts.models import Cart, CartItem, CartStatus, ItemStatus
+from src.db import Conflict, Session, now
 from src.notifications.service import active_user_ids, notify
 from src.products.models import Product, Vendor
 from src.products.router import create_product, create_vendor
@@ -41,16 +39,15 @@ def label(cart: Cart) -> str:
     return cart.title or f"Cart #{cart.id}"
 
 
-def get_cart(db: Session, cart_id: int, lock: bool = False) -> Cart:
-    q = select(Cart).where(Cart.id == cart_id).execution_options(populate_existing=True)
-    cart = db.scalar(q.with_for_update() if lock else q)
+def get_cart(db: Session, cart_id: int) -> Cart:
+    cart = db.get(Cart, cart_id)
     if cart is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Cart not found.")
     return cart
 
 
 def open_cart(db: Session, cart_id: int) -> Cart:
-    """The cart, or 409 cart_closed. The DB trigger re-checks under lock (races)."""
+    """The cart, or 409 cart_closed. Line writes re-check it on commit (races)."""
     cart = get_cart(db, cart_id)
     if cart.status != CartStatus.open:
         raise err(409, "cart_closed", "This cart is no longer open for changes.")
@@ -59,11 +56,7 @@ def open_cart(db: Session, cart_id: int) -> Cart:
 
 def get_line(db: Session, cart_id: int, item_id: int, pending: bool) -> CartItem:
     """A catalog line (pending=False) or a pending request (pending=True), else 404."""
-    item = db.scalar(
-        select(CartItem)
-        .where(CartItem.id == item_id, CartItem.cart_id == cart_id)
-        .execution_options(populate_existing=True)
-    )
+    item = db.get(CartItem, item_id, cart_id)
     if item is None or (not pending and item.status == ItemStatus.pending):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Item not found.")
     return item
@@ -72,27 +65,28 @@ def get_line(db: Session, cart_id: int, item_id: int, pending: bool) -> CartItem
 # --- read models ---------------------------------------------------------------------
 
 
+def catalog(db: Session) -> tuple[dict[int, Product], dict[int, Vendor]]:
+    """Every product and vendor by id: two Queries instead of one get per line."""
+    return {p.id: p for p in db.all(Product)}, {v.id: v for v in db.all(Vendor)}
+
+
 def _rows(db: Session, cart_id: int, item_id: int | None = None):
-    """Items + live product/vendor + owner in one query (no N+1)."""
-    q = (
-        select(CartItem, Product, Vendor, User)
-        .join(User, User.id == CartItem.user_id)
-        .outerjoin(Product, Product.id == CartItem.product_id)
-        .outerjoin(Vendor, Vendor.id == Product.vendor_id)
-        .where(CartItem.cart_id == cart_id)
-        .order_by(
-            func.lower(
-                func.coalesce(
-                    CartItem.snap_product_name, Product.name, CartItem.req_name
-                )
-            ),
-            CartItem.id,
-        )
-        .execution_options(populate_existing=True)
+    """(line, live product, its vendor, owner), ordered by name then id."""
+    products, vendors = catalog(db)
+    users = {u.id: u for u in db.all(User)}
+    rows = []
+    for ci in db.all(CartItem, cart_id):
+        if item_id is not None and ci.id != item_id:
+            continue
+        p = products.get(ci.product_id)
+        rows.append((ci, p, vendors.get(p.vendor_id) if p else None, users[ci.user_id]))
+    return sorted(
+        rows,
+        key=lambda r: (
+            (r[0].snap_product_name or (r[1].name if r[1] else None) or r[0].req_name).lower(),
+            r[0].id,
+        ),
     )
-    if item_id is not None:
-        q = q.where(CartItem.id == item_id)
-    return db.execute(q).all()
 
 
 def _details(ci: CartItem) -> dict:
@@ -191,20 +185,22 @@ def summary(db: Session, cart: Cart) -> s.Summary:
     """Per vendor, quantities summed across users. Snapshot columns are only set on
     ordered carts, so coalesce(snapshot, live) gives snapshots there and live prices
     on the open cart."""
-    pname = func.coalesce(CartItem.snap_product_name, Product.name)
-    price = func.coalesce(CartItem.snap_unit_price, Product.price)
-    vid = func.coalesce(CartItem.snap_vendor_id, Vendor.id)
-    vname = func.coalesce(CartItem.snap_vendor_name, Vendor.name)
-    rows = db.execute(
-        select(
-            CartItem.product_id, pname, price, vid, vname, func.sum(CartItem.quantity)
+    products, vendors_by_id = catalog(db)
+    sums: dict[tuple, int] = {}
+    for ci in db.all(CartItem, cart.id):
+        if ci.status != ItemStatus.active:
+            continue
+        p = products[ci.product_id]
+        v = vendors_by_id[p.vendor_id]
+        key = (
+            ci.product_id,
+            ci.snap_product_name or p.name,
+            ci.snap_unit_price if ci.snap_unit_price is not None else p.price,
+            ci.snap_vendor_id or v.id,
+            ci.snap_vendor_name or v.name,
         )
-        .join(Product, Product.id == CartItem.product_id)
-        .join(Vendor, Vendor.id == Product.vendor_id)
-        .where(CartItem.cart_id == cart.id, CartItem.status == ItemStatus.active)
-        .group_by(CartItem.product_id, pname, price, vid, vname)
-        .order_by(func.lower(pname))
-    ).all()
+        sums[key] = sums.get(key, 0) + ci.quantity
+    rows = sorted(((*k, q) for k, q in sums.items()), key=lambda r: r[1].lower())
     groups: dict[int, s.SummaryVendor] = {}
     for pid, name, unit, v_id, v_name, qty in rows:
         line = s.SummaryLine(
@@ -336,16 +332,14 @@ def _request_json(item: CartItem) -> dict:
 def requester_line(
     db: Session, cart_id: int, user_id: int, product_id: int
 ) -> CartItem | None:
-    """The user's line for this product, locked so a merge can't lose an update."""
-    return db.scalar(
-        select(CartItem)
-        .where(
-            CartItem.cart_id == cart_id,
-            CartItem.user_id == user_id,
-            CartItem.product_id == product_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    """The user's line for this product (unique per cart, user, product)."""
+    return next(
+        (
+            i
+            for i in db.all(CartItem, cart_id)
+            if i.user_id == user_id and i.product_id == product_id
+        ),
+        None,
     )
 
 
@@ -358,7 +352,9 @@ def resolve_request(
     request: Request,
 ) -> int:
     """Map a request to a catalog product (creating product/vendor if asked).
-    Returns the id of the resulting active line (may be a pre-existing one)."""
+    Returns the id of the resulting active line (may be a pre-existing one).
+    If the requester adds the same product meanwhile, the commit fails on the line's
+    unique marker; the router retries and this then merges."""
     if data.product_id is not None:
         product = db.get(Product, data.product_id)
         if product is None:
@@ -375,19 +371,12 @@ def resolve_request(
     before = _request_json(item)
     existing = requester_line(db, cart.id, item.user_id, product.id)
     if existing is None:
-        try:
-            with db.begin_nested():
-                item.product_id = product.id
-                item.status = ItemStatus.active
-                item.resolved_by = user.id
-                item.resolved_at = func.now()
-            line_id = item.id
-        except IntegrityError as e:
-            if getattr(e.orig, "pgcode", None) != "23505":
-                raise
-            # The requester added this product concurrently: merge into that line.
-            existing = requester_line(db, cart.id, item.user_id, product.id)
-    if existing is not None:
+        item.product_id = product.id
+        item.status = ItemStatus.active
+        item.resolved_by = user.id
+        item.resolved_at = now()
+        line_id = item.id
+    else:
         existing.quantity += item.quantity
         db.delete(item)
         line_id = existing.id
@@ -448,53 +437,45 @@ def reject_request(
 
 
 def checkout(db: Session, cart_id: int, user: User, request: Request) -> s.Summary:
-    """Design 6.5. The FOR UPDATE lock serialises with the cart_items trigger's FOR SHARE,
-    so a concurrent item write is either in the snapshot or rejected with IA409."""
-    cart = get_cart(db, cart_id, lock=True)
+    """Design 6.5. The commit is conditional on the cart's _v, which every line write
+    bumps: a line added after we read the lines makes it fail, and the retry
+    snapshots it too. A line write after the commit fails on status (cart_closed)."""
+    try:
+        return _checkout(db, cart_id, user, request)
+    except Conflict:
+        return _checkout(db, cart_id, user, request)
+
+
+def _checkout(db: Session, cart_id: int, user: User, request: Request) -> s.Summary:
+    cart = get_cart(db, cart_id)
     if cart.status == CartStatus.ordered:
         return summary(db, cart)  # idempotent retry
     if cart.status == CartStatus.cancelled:
         raise err(409, "cart_closed", "This cart was cancelled.")
-    counts = dict(
-        db.execute(
-            select(CartItem.status, func.count())
-            .where(CartItem.cart_id == cart.id)
-            .group_by(CartItem.status)
-        ).all()
-    )
-    if counts.get(ItemStatus.pending):
+    lines = db.all(CartItem, cart.id)
+    if any(i.status == ItemStatus.pending for i in lines):
         raise err(
             409,
             "requests_pending",
             "Resolve or reject every item request before checkout.",
         )
-    if not counts.get(ItemStatus.active):
+    if not lines:
         raise err(409, "cart_empty", "The cart has no items.")
-    # Snapshot in one statement while the cart is still open (the guard allows it).
-    db.execute(
-        update(CartItem)
-        .where(
-            CartItem.cart_id == cart.id,
-            CartItem.product_id == Product.id,
-            Product.vendor_id == Vendor.id,
-        )
-        .values(
-            snap_unit_price=Product.price,
-            snap_product_name=Product.name,
-            snap_vendor_id=Vendor.id,
-            snap_vendor_name=Vendor.name,
-        )
-        .execution_options(synchronize_session=False)
-    )
+    # ponytail: lines + cart + audit in one transaction (at most 100 writes); split
+    # the snapshot into batches if a cart ever holds more than ~95 lines.
+    products, vendors = catalog(db)
+    for i in lines:
+        p = products[i.product_id]
+        v = vendors[p.vendor_id]
+        i.snap_unit_price, i.snap_product_name = p.price, p.name
+        i.snap_vendor_id, i.snap_vendor_name = v.id, v.name
     cart.status = CartStatus.ordered
     cart.ordered_by = user.id
-    cart.ordered_at = func.now()
+    cart.ordered_at = now()
     log(db, user.id, "cart.checkout", "cart", cart.id, request=request)
-    total = db.scalar(
-        select(
-            func.coalesce(func.sum(CartItem.quantity * CartItem.snap_unit_price), 0)
-        ).where(CartItem.cart_id == cart.id, CartItem.status == ItemStatus.active)
-    )
+    db.commit()
+    total = sum((i.quantity * i.snap_unit_price for i in lines), Decimal(0))
+    # Its own transaction: the household may have more members than fit above.
     notify(
         db,
         active_user_ids(db),

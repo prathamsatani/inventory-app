@@ -1,21 +1,9 @@
+from dataclasses import field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import (
-    CheckConstraint,
-    Enum,
-    ForeignKey,
-    Index,
-    String,
-    Text,
-    UniqueConstraint,
-    func,
-    text,
-)
-from sqlalchemy.orm import Mapped, mapped_column
-
-from src.database import Base
+from src.db import Model, entity, now
 
 
 class CartStatus(StrEnum):
@@ -29,85 +17,81 @@ class ItemStatus(StrEnum):
     pending = "pending"  # free-text item request awaiting Admin review
 
 
-class Cart(Base):
-    __tablename__ = "carts"
-    __table_args__ = (
-        # At most one open cart (D-1).
-        Index(
-            "one_open_cart",
-            text("(true)"),
-            unique=True,
-            postgresql_where=text("status = 'open'"),
-        ),
-    )
-    id: Mapped[int] = mapped_column(primary_key=True)
-    title: Mapped[str | None] = mapped_column(String(100))
-    target_date: Mapped[date | None]
-    status: Mapped[CartStatus] = mapped_column(
-        Enum(CartStatus, name="cart_status"), server_default=CartStatus.open
-    )
-    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    ordered_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    ordered_at: Mapped[datetime | None]
-    cancelled_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    cancelled_at: Mapped[datetime | None]
+@entity
+class Cart(Model):
+    pk = "CART"
+    # At most one open cart (D-1): a marker exists only while status is open.
+    unique = {  # noqa: RUF012
+        "one_open_cart": lambda c: "open" if c.status == CartStatus.open else None
+    }
+    # Ordered and cancelled carts never change again (was the carts_guard trigger).
+    frozen_unless = {"status": CartStatus.open}  # noqa: RUF012
+    id: int | None = None
+    title: str | None = None
+    target_date: date | None = None
+    status: CartStatus = CartStatus.open
+    created_by: int
+    created_at: datetime = field(default_factory=now)
+    ordered_by: int | None = None
+    ordered_at: datetime | None = None
+    cancelled_by: int | None = None
+    cancelled_at: datetime | None = None
 
 
-class CartItem(Base):
-    __tablename__ = "cart_items"
-    __table_args__ = (
-        # NULL product_ids are distinct, so many pending requests are allowed (FR-CART-5).
-        UniqueConstraint("cart_id", "user_id", "product_id"),
-        CheckConstraint("quantity >= 1", name="quantity_positive"),
-        CheckConstraint(
-            "status = 'pending' OR product_id IS NOT NULL",
-            name="product_unless_pending",
-        ),
-        CheckConstraint(
-            "status = 'active' OR req_name IS NOT NULL", name="name_if_pending"
-        ),
-    )
-    id: Mapped[int] = mapped_column(primary_key=True)
-    cart_id: Mapped[int] = mapped_column(ForeignKey("carts.id"), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"))
-    quantity: Mapped[int]
-    status: Mapped[ItemStatus] = mapped_column(
-        Enum(ItemStatus, name="item_status"), server_default=ItemStatus.active
-    )
+@entity
+class CartItem(Model):
+    """A cart line. Every write also touches its cart on condition status = open
+    (was the cart_items_guard trigger), so a write racing checkout is rejected."""
+
+    pk = "CART#{}"
+    pk_field = "cart_id"
+    # Product lines are unique per (cart, user, product); pending requests have no
+    # product, so any number of them is allowed (FR-CART-5).
+    unique = {  # noqa: RUF012
+        "cart_items_cart_id_user_id_product_id_key": lambda i: (
+            f"{i.cart_id}#{i.user_id}#{i.product_id}" if i.product_id else None
+        )
+    }
+    parent_ref = (Cart, "cart_id")
+    parent_ok = {"status": CartStatus.open}  # noqa: RUF012
+    id: int | None = None
+    cart_id: int
+    user_id: int
+    product_id: int | None = None
+    quantity: int
+    status: ItemStatus = ItemStatus.active
 
     # Item-request details (FR-REQ-1), kept after resolution for history (FR-REQ-7).
-    req_name: Mapped[str | None] = mapped_column(String(150))
-    req_description: Mapped[str | None] = mapped_column(Text)
-    req_brand: Mapped[str | None] = mapped_column(String(100))
-    req_url: Mapped[str | None] = mapped_column(String(2048))
-    req_preferred_vendor: Mapped[str | None] = mapped_column(String(100))
-    req_estimated_price: Mapped[Decimal | None]
-    req_notes: Mapped[str | None] = mapped_column(Text)
-    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    resolved_at: Mapped[datetime | None]
+    req_name: str | None = None
+    req_description: str | None = None
+    req_brand: str | None = None
+    req_url: str | None = None
+    req_preferred_vendor: str | None = None
+    req_estimated_price: Decimal | None = None
+    req_notes: str | None = None
+    resolved_by: int | None = None
+    resolved_at: datetime | None = None
 
     # Snapshot taken at checkout (FR-ORD-3).
-    snap_product_name: Mapped[str | None] = mapped_column(String(150))
-    snap_vendor_id: Mapped[int | None] = mapped_column(ForeignKey("vendors.id"))
-    snap_vendor_name: Mapped[str | None] = mapped_column(String(100))
-    snap_unit_price: Mapped[Decimal | None]
+    snap_product_name: str | None = None
+    snap_vendor_id: int | None = None
+    snap_vendor_name: str | None = None
+    snap_unit_price: Decimal | None = None
 
-    added_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    added_at: datetime = field(default_factory=now)
+    updated_at: datetime = field(default_factory=now)
 
 
-class CartVendorNote(Base):
+@entity
+class CartVendorNote(Model):
     """Fulfilment notes on an ordered cart (FR-ORD-9); never touches cart rows."""
 
-    __tablename__ = "cart_vendor_notes"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    cart_id: Mapped[int] = mapped_column(ForeignKey("carts.id"), index=True)
-    vendor_id: Mapped[int] = mapped_column(ForeignKey("vendors.id"))
-    vendor_order_ref: Mapped[str | None] = mapped_column(String(100))
-    note: Mapped[str | None] = mapped_column(Text)
-    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    pk = "NOTE#{}"
+    pk_field = "cart_id"
+    id: int | None = None
+    cart_id: int
+    vendor_id: int
+    vendor_order_ref: str | None = None
+    note: str | None = None
+    created_by: int
+    created_at: datetime = field(default_factory=now)

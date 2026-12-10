@@ -1,10 +1,10 @@
-"""Proves the shared harness and the DB invariants every domain relies on."""
+"""Proves the shared harness and the storage invariants every domain relies on."""
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 
 from src.auth.permissions import effective_permissions
+from src.carts.models import Cart, CartItem, CartStatus
+from src.db import Conflict, GuardViolation, Session, UniqueViolation
 
 
 def test_seeded_roles_inherit_permissions(make_user):
@@ -19,33 +19,65 @@ def test_seeded_roles_inherit_permissions(make_user):
 
 def test_as_user_authenticates_requests(client, make_user, as_user):
     as_user(make_user())
-    # Any route guarded by require() now sees this user; healthz proves the app is up.
     assert client.get("/healthz").status_code == 200
 
 
-def test_ordered_cart_items_are_immutable_even_via_raw_sql(db, make_user):
+def _open_cart(db, user):
+    cart = db.add(Cart(created_by=user.id))
+    db.commit()
+    return cart
+
+
+def test_ordered_cart_lines_are_immutable(db, make_user):
     u = make_user("Admin")
-    vid = db.execute(
-        text("INSERT INTO vendors (name) VALUES ('V') RETURNING id")
-    ).scalar()
-    pid = db.execute(
-        text(
-            "INSERT INTO products (vendor_id, name, price) VALUES (:v, 'P', 1) RETURNING id"
-        ),
-        {"v": vid},
-    ).scalar()
-    cid = db.execute(
-        text("INSERT INTO carts (created_by) VALUES (:u) RETURNING id"), {"u": u.id}
-    ).scalar()
-    db.execute(
-        text(
-            "INSERT INTO cart_items (cart_id, user_id, product_id, quantity) VALUES (:c, :u, :p, 1)"
-        ),
-        {"c": cid, "u": u.id, "p": pid},
-    )
-    db.execute(text("UPDATE carts SET status = 'ordered' WHERE id = :c"), {"c": cid})
-    with pytest.raises(DBAPIError) as exc, db.begin_nested():
-        db.execute(
-            text("UPDATE cart_items SET quantity = 9 WHERE cart_id = :c"), {"c": cid}
-        )
-    assert exc.value.orig.pgcode == "IA409"
+    cart = _open_cart(db, u)
+    db.add(CartItem(cart_id=cart.id, user_id=u.id, product_id=1, quantity=1))
+    db.commit()
+    other = Session()  # another request
+    other.get(Cart, cart.id).status = CartStatus.ordered
+    other.commit()
+    line = Session().all(CartItem, cart.id)[0]
+    line.quantity = 9
+    with pytest.raises(GuardViolation):
+        line._db.commit()
+
+
+def test_a_closed_cart_cannot_change(db, make_user):
+    cart = _open_cart(db, make_user("Admin"))
+    cart.status = CartStatus.cancelled
+    db.commit()
+    cart.title = "renamed"
+    with pytest.raises(GuardViolation):
+        db.commit()
+
+
+def test_one_open_cart_and_unique_lines(db, make_user):
+    u = make_user("Admin")
+    cart = _open_cart(db, u)
+    db.add(Cart(created_by=u.id))
+    with pytest.raises(UniqueViolation) as exc:
+        db.commit()
+    assert exc.value.constraint == "one_open_cart"
+    for _ in range(2):
+        db.add(CartItem(cart_id=cart.id, user_id=u.id, product_id=5, quantity=1))
+    with pytest.raises(UniqueViolation):
+        db.commit()
+
+
+def test_a_stale_write_conflicts(db, make_user):
+    u = make_user()
+    a, b = Session().get(type(u), u.id), Session().get(type(u), u.id)
+    a.fname = "A"
+    a._db.commit()
+    b.fname = "B"
+    with pytest.raises(Conflict):
+        b._db.commit()
+
+
+def test_changing_a_unique_value_moves_its_marker(db, make_user):
+    u = make_user(email="old@example.org")
+    u.email = "new@example.org"
+    db.commit()
+    make_user(email="old@example.org")  # free again
+    with pytest.raises(UniqueViolation):
+        make_user(email="NEW@example.org")

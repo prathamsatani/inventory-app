@@ -1,11 +1,14 @@
 """Admin CLI.
 
+uv run python -m src.cli init
+    Create the tables (DynamoDB Local only; on AWS they come from template.yaml)
+    and seed roles and permissions. Idempotent.
 uv run python -m src.cli create-superadmin --email E --fname F --lname L [--phone P]
     Password from $SUPERADMIN_PASSWORD, else prompted. --phone (E.164) lets the
     Superadmin use the WhatsApp bot too.
 uv run python -m src.cli maintenance
-    Nightly: expire join requests pending 14 days (FR-ONB-10) and delete
-    notifications older than 180 days.
+    Nightly: expire join requests pending 14 days (FR-ONB-10). Notifications older
+    than 180 days are removed by DynamoDB TTL. On AWS: maintenance_handler.
 uv run python -m src.cli seed-demo
     Idempotent demo data (refused in production). Every demo user's password is
     demo-password-1.
@@ -18,22 +21,21 @@ import sys
 from datetime import timedelta
 from decimal import Decimal
 
+from botocore.exceptions import ClientError
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
 
 from src.audit import service as audit
-from src.auth.models import AccountStatus, Role, User
+from src.auth.models import AccountStatus, User
+from src.auth.permissions import role_by_name, seed_rbac
 from src.auth.phone import normalize_phone
 from src.auth.schemas import ConsoleCredentials
 from src.auth.security import hash_password
 from src.config import settings
-from src.database import SessionLocal
+from src.db import Conflict, Session, create_tables, now
 from src.notifications.models import Notification
 from src.products.models import Product, Vendor
 
 JOIN_REQUEST_TTL = timedelta(days=14)
-NOTIFICATION_RETENTION = timedelta(days=180)
 
 DEMO_PASSWORD = "demo-password-1"
 DEMO_USERS = [
@@ -70,12 +72,19 @@ DEMO_CATALOG = {
 }
 
 
-def _role(db, name: str) -> Role:
-    return db.scalar(select(Role).where(Role.name == name))
-
-
 def _user_exists(db, email: str) -> bool:
-    return db.scalar(select(User.id).where(func.lower(User.email) == email)) is not None
+    return any(u.email and u.email.lower() == email for u in db.all(User))
+
+
+def init() -> None:
+    try:
+        create_tables()
+        print("Created tables.")
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ResourceInUseException":
+            raise
+    seed_rbac(Session())
+    print("Roles and permissions ready.")
 
 
 def create_superadmin(
@@ -94,37 +103,34 @@ def create_superadmin(
     except ValidationError as e:
         # Not str(e): that would echo the password back.
         sys.exit("; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
-    with SessionLocal() as db:
-        email = body.email.lower()
-        if _user_exists(db, email):
-            sys.exit(f"A user with email {email} already exists.")
-        if phone and db.scalar(select(User.id).where(User.phone_number == phone)):
-            sys.exit(f"A user with phone {phone} already exists.")
-        db.add(
-            User(
-                email=email,
-                phone_number=phone,
-                fname=fname,
-                lname=lname,
-                hashed_password=hash_password(body.password),
-                role=_role(db, "Superadmin"),
-            )
+    db = Session()
+    email = body.email.lower()
+    if _user_exists(db, email):
+        sys.exit(f"A user with email {email} already exists.")
+    if phone and any(u.phone_number == phone for u in db.all(User)):
+        sys.exit(f"A user with phone {phone} already exists.")
+    db.add(
+        User(
+            email=email,
+            phone_number=phone,
+            fname=fname,
+            lname=lname,
+            hashed_password=hash_password(body.password),
+            role_id=role_by_name(db, "Superadmin").id,
         )
-        db.commit()
+    )
+    db.commit()
     print(f"Created Superadmin {email}" + (f" ({phone})" if phone else ""))
 
 
-def run_maintenance(db: Session) -> tuple[int, int]:
-    """Returns (expired join requests, deleted notifications). Caller commits."""
-    cutoff = func.now() - JOIN_REQUEST_TTL
-    stale = list(
-        db.scalars(
-            select(User)
-            .where(User.status == AccountStatus.pending, User.created_at < cutoff)
-            .with_for_update(skip_locked=True)  # an Admin may be deciding right now
-        )
-    )
-    for user in stale:
+def run_maintenance(db: Session) -> int:
+    """Expire join requests pending 14 days; returns how many. Each one commits on
+    its own; one an Admin decides at the same moment fails on _v and is skipped."""
+    cutoff = now() - JOIN_REQUEST_TTL
+    expired = 0
+    for user in [
+        u for u in db.all(User) if u.status == AccountStatus.pending and u.created_at < cutoff
+    ]:
         audit.log(
             db,
             None,
@@ -137,61 +143,58 @@ def run_maintenance(db: Session) -> tuple[int, int]:
                 "lname": user.lname,
             },
         )
-        db.execute(delete(Notification).where(Notification.user_id == user.id))
+        for n in db.all(Notification, user.id):
+            db.delete(n)
         db.delete(user)
-    deleted = db.execute(
-        delete(Notification).where(
-            Notification.created_at < func.now() - NOTIFICATION_RETENTION
-        )
-    ).rowcount
-    return len(stale), deleted
+        try:
+            db.commit()
+            expired += 1
+        except Conflict:
+            db.rollback()
+    return expired
 
 
 def maintenance() -> None:
-    with SessionLocal() as db:
-        expired, deleted = run_maintenance(db)
-        db.commit()
-    print(f"Expired {expired} join request(s); deleted {deleted} old notification(s).")
+    print(f"Expired {run_maintenance(Session())} join request(s).")
+
+
+def maintenance_handler(event, context) -> dict:
+    """Lambda entry point for the daily EventBridge schedule."""
+    return {"expired": run_maintenance(Session())}
 
 
 def seed_demo() -> None:
     if settings.is_prod:
         sys.exit("seed-demo refuses to run with APP_ENV=production.")
-    with SessionLocal() as db:
-        hashed = hash_password(DEMO_PASSWORD)
-        for email, fname, lname, role in DEMO_USERS:
-            if not _user_exists(db, email):
+    db = Session()
+    hashed = hash_password(DEMO_PASSWORD)
+    for email, fname, lname, role in DEMO_USERS:
+        if not _user_exists(db, email):
+            db.add(
+                User(
+                    email=email,
+                    fname=fname,
+                    lname=lname,
+                    hashed_password=hashed,
+                    role_id=role_by_name(db, role).id,
+                )
+            )
+    db.commit()
+    vendors = {v.name: v for v in db.all(Vendor)}
+    products = {(p.vendor_id, p.name) for p in db.all(Product)}
+    for vendor_name, items in DEMO_CATALOG.items():
+        vendor = vendors.get(vendor_name) or db.add(Vendor(name=vendor_name))
+        for name, price, weight, sku in items:
+            if (vendor.id, name) not in products:
                 db.add(
-                    User(
-                        email=email,
-                        fname=fname,
-                        lname=lname,
-                        hashed_password=hashed,
-                        role=_role(db, role),
+                    Product(
+                        vendor_id=vendor.id,
+                        name=name,
+                        price=Decimal(price),
+                        weight=Decimal(weight),
+                        sku=sku,
                     )
                 )
-        for vendor_name, products in DEMO_CATALOG.items():
-            vendor = db.scalar(select(Vendor).where(Vendor.name == vendor_name))
-            if vendor is None:
-                vendor = Vendor(name=vendor_name)
-                db.add(vendor)
-                db.flush()
-            for name, price, weight, sku in products:
-                exists = db.scalar(
-                    select(Product.id).where(
-                        Product.vendor_id == vendor.id, Product.name == name
-                    )
-                )
-                if not exists:
-                    db.add(
-                        Product(
-                            vendor_id=vendor.id,
-                            name=name,
-                            price=Decimal(price),
-                            weight=Decimal(weight),
-                            sku=sku,
-                        )
-                    )
         db.commit()
     print(f"Demo data ready. Users {', '.join(u[0] for u in DEMO_USERS)}")
     print(f"all have the password {DEMO_PASSWORD!r}.")
@@ -205,10 +208,13 @@ def main(argv: list[str] | None = None) -> None:
     sa.add_argument("--fname", required=True)
     sa.add_argument("--lname", required=True)
     sa.add_argument("--phone", help="WhatsApp number in E.164 form, e.g. +15551234567")
-    sub.add_parser("maintenance", help="nightly clean-up (run from cron)")
+    sub.add_parser("init", help="create local tables and seed roles")
+    sub.add_parser("maintenance", help="nightly clean-up")
     sub.add_parser("seed-demo", help="load idempotent demo users and catalog")
     args = parser.parse_args(argv)
-    if args.command == "create-superadmin":
+    if args.command == "init":
+        init()
+    elif args.command == "create-superadmin":
         create_superadmin(args.email, args.fname, args.lname, args.phone)
     elif args.command == "maintenance":
         maintenance()

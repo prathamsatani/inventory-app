@@ -3,21 +3,16 @@ from collections.abc import Generator
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy.orm import Session
 
 from src.auth import security
 from src.auth.models import User
 from src.auth.permissions import has_permission
 from src.config import settings
-from src.database import SessionLocal
+from src.db import Session
 
 
 def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield Session()
 
 
 def current_user(request: Request, db: Session = Depends(get_db)) -> User:

@@ -1,7 +1,7 @@
 import logging
 import math
 import smtplib
-from datetime import timedelta
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 
 import jwt
@@ -13,12 +13,7 @@ from fastapi import (
     Request,
     Response,
 )
-from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
-
 from src.audit import service as audit
-from src.audit.models import AuditLog
 from src.auth import security
 from src.auth.dependencies import current_user, get_db
 from src.auth.models import User
@@ -31,6 +26,7 @@ from src.auth.schemas import (
     ResetRequest,
 )
 from src.config import settings
+from src.db import Conflict, Model, Session, UniqueViolation, entity, now
 from src.users.schemas import Me, me
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -41,7 +37,8 @@ FAILED_LOGIN_WINDOW = timedelta(minutes=15)
 
 
 def _user_by_email(db: Session, email: str) -> User | None:
-    return db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+    email = email.lower()
+    return next((u for u in db.all(User) if u.email and u.email.lower() == email), None)
 
 
 def _email_taken() -> HTTPException:
@@ -60,34 +57,59 @@ def _no_console_access() -> HTTPException:
     )
 
 
+@entity
+class LoginFailures(Model):
+    """Failed logins per email or client IP in the current 15-minute window
+    (replaces counting auth.login_failed audit rows). TTL removes old windows."""
+
+    pk = "RATE#{}"
+    pk_field = "subject"
+    id: int = 0
+    subject: str  # "EMAIL#a@b.c" or "IP#1.2.3.4"
+    times: list[str]  # ISO timestamps of recent failures
+
+    def extra(self) -> dict:
+        return {"expires_at": int((now() + FAILED_LOGIN_WINDOW).timestamp())}
+
+
+def _subjects(email: str, ip: str | None) -> list[str]:
+    return [f"EMAIL#{email}"] + ([f"IP#{ip}"] if ip else [])
+
+
+def _recent(rec: LoginFailures | None) -> list:
+    cutoff = now() - FAILED_LOGIN_WINDOW
+    return [t for t in (rec.times if rec else []) if datetime.fromisoformat(t) > cutoff]
+
+
 def _check_rate_limit(db: Session, email: str, ip: str | None) -> None:
     """NFR-SEC-5: 429 once 5 failures in 15 min match this email or client IP.
 
-    The IP is request.client.host. Behind Caddy and the Next.js rewrite every request
-    arrives from a proxy, so uvicorn must run with `--proxy-headers
-    --forwarded-allow-ips=<proxy IPs>`, or all clients share one IP (and one limit).
+    The IP is request.client.host (see main.client_ip for how it is trusted).
     """
-    match = AuditLog.after["email"].astext == email
-    if ip:
-        match = or_(match, func.host(AuditLog.ip) == ip)
-    # When the 5th most recent matching failure ages out, the count drops below 5.
-    remaining = db.scalar(
-        select(AuditLog.created_at + FAILED_LOGIN_WINDOW - func.now())
-        .where(
-            AuditLog.action == "auth.login_failed",
-            AuditLog.created_at > func.now() - FAILED_LOGIN_WINDOW,
-            match,
-        )
-        .order_by(AuditLog.created_at.desc())
-        .offset(FAILED_LOGIN_LIMIT - 1)
-        .limit(1)
-    )
-    if remaining is not None:
+    waits = []
+    for subject in _subjects(email, ip):
+        times = sorted(_recent(db.get(LoginFailures, 0, subject)), reverse=True)
+        if len(times) >= FAILED_LOGIN_LIMIT:
+            # When the 5th most recent failure ages out, the count drops below 5.
+            fifth = datetime.fromisoformat(times[FAILED_LOGIN_LIMIT - 1])
+            waits.append(fifth + FAILED_LOGIN_WINDOW - now())
+    if waits:
+        remaining = max(waits)
         raise HTTPException(
             429,
             {"code": "rate_limited", "message": "Too many failed logins. Try later."},
             headers={"Retry-After": str(max(1, math.ceil(remaining.total_seconds())))},
         )
+
+
+def _record_failure(db: Session, email: str, ip: str | None) -> None:
+    for subject in _subjects(email, ip):
+        rec = db.get(LoginFailures, 0, subject)
+        times = _recent(rec)[-FAILED_LOGIN_LIMIT:] + [now().isoformat()]
+        if rec is None:
+            db.add(LoginFailures(subject=subject, times=times))
+        else:
+            rec.times = times
 
 
 @router.post("/login", response_model=Me)
@@ -96,7 +118,8 @@ def login(
 ):
     request.state.channel = "console"
     email = body.email.strip().lower()
-    _check_rate_limit(db, email, request.client.host if request.client else None)
+    ip = request.client.host if request.client else None
+    _check_rate_limit(db, email, ip)
     user = _user_by_email(db, email)
     ok, new_hash = security.verify_password(
         body.password, user.hashed_password if user else None
@@ -105,7 +128,11 @@ def login(
         audit.log(
             db, None, "auth.login_failed", after={"email": email}, request=request
         )
-        db.commit()
+        _record_failure(db, email, ip)
+        try:
+            db.commit()
+        except (Conflict, UniqueViolation):  # a parallel failure updated the counter
+            db.rollback()
         raise HTTPException(
             401, {"code": "invalid_credentials", "message": "Wrong email or password."}
         )
@@ -177,8 +204,8 @@ def reset_request(
 def reset_confirm(body: ResetConfirm, request: Request, db: Session = Depends(get_db)):
     try:
         claims = security.decode(body.token, purpose="reset")
-        # Locked so two concurrent uses of one link can't both pass the ver check.
-        user = db.get(User, int(claims["sub"]), with_for_update=True)
+        # Two concurrent uses of one link: the second commit fails on _v (409).
+        user = db.get(User, int(claims["sub"]))
     except (jwt.InvalidTokenError, ValueError):
         user = None
     if not user or not user.is_active or claims["ver"] != user.token_version:
@@ -223,7 +250,7 @@ def console_setup_confirm(
     request.state.channel = "console"
     try:
         claims = security.decode(body.token, purpose="console_setup")
-        user = db.get(User, int(claims["sub"]), with_for_update=True)
+        user = db.get(User, int(claims["sub"]))
     except (jwt.InvalidTokenError, ValueError):
         user = None
     if not user or not user.is_active or claims["ver"] != user.token_version:
@@ -237,20 +264,13 @@ def console_setup_confirm(
     if not has_console_access(db, user):
         raise _no_console_access()
     email = body.email.lower()
-    taken = db.scalar(
-        select(User.id).where(func.lower(User.email) == email, User.id != user.id)
-    )
-    if taken:
+    taken = _user_by_email(db, email)
+    if taken and taken.id != user.id:
         raise _email_taken()
     before = {"email": user.email, "had_password": user.hashed_password is not None}
     user.email = email
     user.hashed_password = security.hash_password(body.password)
     user.token_version += 1  # single-use link; ends other sessions and bot tokens
-    try:
-        with db.begin_nested():  # the pre-check races with uq_users_email_lower
-            db.flush()
-    except IntegrityError:
-        raise _email_taken() from None
     audit.log(
         db,
         user.id,
@@ -261,6 +281,9 @@ def console_setup_confirm(
         {"email": email},
         request,
     )
-    db.commit()
+    try:
+        db.commit()
+    except UniqueViolation:  # the pre-check races with uq_users_email_lower
+        raise _email_taken() from None
     security.set_session_cookie(response, user)
     return me(user)

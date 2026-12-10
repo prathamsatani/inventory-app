@@ -1,9 +1,9 @@
 """Item requests: submit, edit/withdraw, resolve (incl. merge and inline catalog), reject."""
 
-from sqlalchemy import select
 from test_carts import API, add, audits, new_cart, notes, product, vendor
 
 from src.carts.models import CartItem
+from src.db import Session
 from src.products.models import Product, Vendor
 
 REQ = {"req_name": "Label tape 12mm", "quantity": 4}
@@ -74,7 +74,7 @@ def test_withdraw_removes_request(client, db, make_user, as_user):
     as_user(make_user())
     req_id = _request(client, cart_id).json()["id"]
     assert client.delete(f"{API}/carts/{cart_id}/requests/{req_id}").status_code == 204
-    assert db.get(CartItem, req_id) is None
+    assert Session().get(CartItem, req_id, cart_id) is None
 
 
 def test_general_user_cannot_resolve_or_reject(client, db, make_user, as_user):
@@ -129,7 +129,7 @@ def test_resolve_merges_into_requesters_existing_line(client, db, make_user, as_
     )
     assert r.status_code == 200
     assert r.json()["id"] == line_id and r.json()["quantity"] == 6
-    assert db.get(CartItem, req_id) is None
+    assert Session().get(CartItem, req_id, cart_id) is None
 
 
 def test_resolve_with_new_product_and_new_vendor(client, db, make_user, as_user):
@@ -147,7 +147,7 @@ def test_resolve_with_new_product_and_new_vendor(client, db, make_user, as_user)
     }
     r = client.post(f"{API}/carts/{cart_id}/requests/{req_id}/resolve", json=body)
     assert r.status_code == 200
-    prod = db.scalar(select(Product).where(Product.name == "Tape 12mm"))
+    prod = next(p for p in Session().all(Product) if p.name == "Tape 12mm")
     v = db.get(Vendor, prod.vendor_id)
     assert v.name == "Inline Labels Co" and r.json()["product"]["id"] == prod.id
     assert audits(db, "catalog.vendor_created", v.id)
@@ -190,7 +190,7 @@ def test_reject_deletes_audits_and_notifies(client, db, make_user, as_user):
     as_user(admin)
     url = f"{API}/carts/{cart_id}/requests/{req_id}/reject"
     assert client.post(url, json={"reason": "Not stocked"}).status_code == 204
-    assert db.get(CartItem, req_id) is None
+    assert Session().get(CartItem, req_id, cart_id) is None
     (row,) = audits(db, "request.rejected", req_id)
     assert row.before["req_notes"] == "urgent" and row.after == {
         "reason": "Not stocked"
@@ -250,4 +250,4 @@ def test_resolve_merges_when_requester_adds_same_product_concurrently(
     )
     assert r.status_code == 200
     assert r.json()["id"] == line_id and r.json()["quantity"] == 6
-    assert db.get(CartItem, req_id) is None
+    assert Session().get(CartItem, req_id, cart_id) is None
