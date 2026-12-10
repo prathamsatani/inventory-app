@@ -113,6 +113,10 @@ before risky changes (also billed per GB while kept).
       expires after 24 hours).
 - [ ] App secret → `WA_APP_SECRET`; webhook URL + `WA_VERIFY_TOKEN`; subscribe to
       `messages`.
+- [ ] Subscribe the app to the WhatsApp Business account, or no webhooks arrive
+      even with the callback saved: `POST /{WA_BUSINESS_ACCOUNT_ID}/subscribed_apps`
+      with `WA_ACCESS_TOKEN` (check with `GET` on the same path; the app's name
+      must be listed).
 - [ ] The nine utility templates of design 7.10 submitted (approval can take days;
       submit early even though they are used from M11).
 - [ ] Re-read the WhatsApp Business Messaging Policy on AI assistants before M10.
