@@ -33,7 +33,7 @@ Parameters:
     Description: Gets the $1 budget alert and the dead-letter alarm. Empty = no alerts.
   WebAdapterLayerVersion:
     Type: Number
-    Default: 25
+    Default: 30  # 1.1.0 (checked 2026-12-09, us-east-2)
     Description: >
       Version of AWS Lambda Web Adapter's LambdaAdapterLayerArm64 layer; check the
       latest at github.com/awslabs/aws-lambda-web-adapter.
@@ -135,6 +135,7 @@ Resources:
         Variables:
           AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
           PORT: "8000"
+          AWS_LWA_PORT: "8000"
           APP_ENV: production
           APP_TABLE: !Ref AppTable
           AUDIT_TABLE: !Ref AuditTable
@@ -190,6 +191,7 @@ Resources:
         Variables:
           AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
           PORT: "8100"
+          AWS_LWA_PORT: "8100"
           RUN_WORKERS: "false"
           INBOUND_QUEUE_URL: !Ref InboundQueue
           APP_ENV: production
@@ -242,7 +244,6 @@ Resources:
       CodeUri: .build/bot/
       Runtime: python3.12
       Handler: src.lambdas.dispatch
-      ReservedConcurrentExecutions: 1  # one dispatcher at a time is plenty
       Environment:
         Variables:
           APP_ENV: production
@@ -290,6 +291,7 @@ Resources:
         Variables:
           AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
           PORT: "3000"
+          AWS_LWA_PORT: "3000"
           API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl  # server-side fetches
           ORIGIN_VERIFY: !Ref OriginVerify
       FunctionUrlConfig: {AuthType: NONE}
