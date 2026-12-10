@@ -29,6 +29,7 @@ def test_list_returns_only_own_rows_newest_first(client, db, make_user, as_user)
         "created_at",
         "read_at",
         "channel_status",
+        "data",
     }
 
 

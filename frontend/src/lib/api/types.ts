@@ -3,13 +3,16 @@ export type Money = string;
 export type UserRef = { id: number; name: string };
 export type Page<T> = { items: T[]; total: number };
 
+export type AccountStatus = "pending" | "active" | "denied" | "deactivated";
 export type Me = {
   id: number;
-  email: string;
+  email: string | null; // null: WhatsApp-only member
+  phone_number: string | null; // E.164
   fname: string;
   lname: string;
   contact_number: string | null;
   region: string | null;
+  status: AccountStatus;
   is_active: boolean;
   created_at: string;
   role: { id: number; name: string };
@@ -132,12 +135,22 @@ export type AppNotification = {
   entity_id: number | null;
   created_at: string;
   read_at: string | null;
+  channel_status: "pending" | "sending" | "sent" | "delivered" | "read" | "failed" | "skipped";
+  data: Record<string, unknown> | null;
 };
 
 // --- Admin / Superadmin ---
 export type Override = { permission: string; allow: boolean };
 export type UserAdmin = Omit<Me, "permissions">;
 export type UserDetail = Me & { overrides: Override[] };
+export type JoinRequest = {
+  id: number;
+  fname: string;
+  lname: string;
+  phone_number: string | null;
+  status: "pending" | "denied";
+  requested_at: string;
+};
 export type Role = {
   id: number;
   name: string;

@@ -196,8 +196,9 @@ GET  /notifications/unread-count                authenticated → {count}   (ETa
 POST /notifications/{id}/read                   own only (404 otherwise) → 204
 POST /notifications/read-all                    → 204
 ```
-`Notification` = `{id, type, message, entity_type, entity_id, created_at, read_at, channel_status}`
+`Notification` = `{id, type, message, entity_type, entity_id, created_at, read_at, channel_status, data}`
 `channel_status` = WhatsApp delivery: `pending|sending|sent|delivered|read|failed|skipped`
+`data` = the facts behind the message (cart, product, by, …), per type; may be null.
 (skipped: muted broadcast, no phone, recipient not active, or older than 24 h when claimed).
 
 ## Analytics — owner: notifications/analytics agent

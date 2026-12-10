@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { api, useApi } from "@/lib/api/client";
-import type { Permission, Role, UserDetail } from "@/lib/api/types";
+import type { AccountStatus, Permission, Role, UserDetail } from "@/lib/api/types";
 import { formatDate } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { useSubmit } from "@/lib/useSubmit";
@@ -11,13 +11,21 @@ import { Button, ConfirmDialog, ErrorState, FormError, Input, Select, Spinner, u
 /** API errors (409 last_superadmin, 403 cannot_modify_self, ...) carry readable messages; show them verbatim. */
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong");
 
+export const STATUS_LABEL: Record<AccountStatus, string> = {
+  pending: "Waiting for approval",
+  active: "Active",
+  denied: "Denied",
+  deactivated: "Deactivated",
+};
+
 function Details({ user, canEdit, onSaved }: { user: UserDetail; canEdit: boolean; onSaved: () => void }) {
   const toast = useToast();
   const { busy, error, fields, run } = useSubmit();
   const [f, setF] = useState({
     fname: user.fname,
     lname: user.lname,
-    email: user.email,
+    email: user.email ?? "",
+    phone_number: user.phone_number ?? "",
     contact_number: user.contact_number ?? "",
     region: user.region ?? "",
   });
@@ -31,7 +39,9 @@ function Details({ user, canEdit, onSaved }: { user: UserDetail; canEdit: boolea
           api.patch(`/users/${user.id}`, {
             fname: f.fname.trim(),
             lname: f.lname.trim(),
-            email: f.email.trim(),
+            // A WhatsApp-only member has no email; leave it unset until one is typed.
+            ...(f.email.trim() ? { email: f.email.trim() } : {}),
+            ...(f.phone_number.trim() ? { phone_number: f.phone_number.trim() } : {}),
             contact_number: f.contact_number.trim() || null,
             region: f.region.trim() || null,
           }),
@@ -45,7 +55,8 @@ function Details({ user, canEdit, onSaved }: { user: UserDetail; canEdit: boolea
       <div className="grid gap-3 sm:grid-cols-2">
         <Input label="First name" required value={f.fname} onChange={set("fname")} error={fields.fname} disabled={!canEdit} />
         <Input label="Last name" required value={f.lname} onChange={set("lname")} error={fields.lname} disabled={!canEdit} />
-        <Input label="Email" type="email" required value={f.email} onChange={set("email")} error={fields.email} disabled={!canEdit} />
+        <Input label="Email" type="email" value={f.email} onChange={set("email")} error={fields.email} disabled={!canEdit} hint="Console sign-in only." />
+        <Input label="WhatsApp number" type="tel" value={f.phone_number} onChange={set("phone_number")} error={fields.phone_number} disabled={!canEdit} hint="With country code, e.g. +1 617 555 0100." />
         <Input label="Contact number" value={f.contact_number} onChange={set("contact_number")} error={fields.contact_number} disabled={!canEdit} />
         <Input label="Region" value={f.region} onChange={set("region")} error={fields.region} disabled={!canEdit} />
       </div>
@@ -180,7 +191,7 @@ export function UserDetailScreen({ id }: { id: string }) {
           {u.fname} {u.lname}
         </h1>
         <p className="text-sm text-muted">
-          {u.email} · {u.role.name} · {u.is_active ? "Active" : "Inactive"} · joined {formatDate(u.created_at)}
+          {[u.phone_number, u.email].filter(Boolean).join(" · ")} · {u.role.name} · {STATUS_LABEL[u.status]} · joined {formatDate(u.created_at)}
         </p>
         {self && (
           <p role="note" className="mt-2 rounded-md bg-warning-bg px-3 py-2 text-sm text-warning-fg">
@@ -193,7 +204,7 @@ export function UserDetailScreen({ id }: { id: string }) {
         <h2 id="det-h" className="text-lg font-semibold">
           Details
         </h2>
-        <Details key={u.id + u.email + u.fname + u.lname} user={u} canEdit={can("user:manage")} onSaved={refresh} />
+        <Details key={[u.id, u.email, u.phone_number, u.fname, u.lname].join("|")} user={u} canEdit={can("user:manage")} onSaved={refresh} />
       </section>
 
       {can("rbac:manage") && (
@@ -231,14 +242,21 @@ export function UserDetailScreen({ id }: { id: string }) {
             Account status
           </h2>
           <FormError message={actionError} />
-          {u.is_active ? (
+          {u.status === "active" ? (
             <Button variant="danger" disabled={self} onClick={() => setConfirm(true)}>
               Deactivate user
             </Button>
-          ) : (
+          ) : u.status === "deactivated" ? (
             <Button disabled={self} onClick={reactivate}>
               Reactivate user
             </Button>
+          ) : (
+            <p className="text-sm">
+              {STATUS_LABEL[u.status]}.{" "}
+              <Link href="/admin/members" className="underline">
+                Decide on the Members page
+              </Link>
+            </p>
           )}
         </section>
       )}

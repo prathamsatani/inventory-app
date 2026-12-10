@@ -36,7 +36,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     const e = (data as { error?: { code?: string; message?: string; fields?: Record<string, string> | null } } | null)?.error;
-    // 401 on login/register/password endpoints is a normal form error, not an expired session.
+    // 401 on login/password endpoints is a normal form error, not an expired session.
     if (res.status === 401 && !path.startsWith("/auth/") && typeof window !== "undefined") {
       window.location.assign(loginUrl());
     }
