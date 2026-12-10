@@ -5,10 +5,13 @@ its REST API and `/api/v1/internal` (backend/API.md), and keeps its own state in
 a DynamoDB table (`src/store.py`). On AWS: webhook → SQS FIFO (per phone) →
 `src/lambdas.process`; `src/lambdas.dispatch` delivers notifications.
 
-M9 (this version): webhook with signature check and de-duplication, inbound worker
-(per-phone order, rate limit), sign-up state machine, fixed replies by account state,
-Approve/Deny buttons, and a minimal outbox dispatcher that sends inside the 24-hour
-window. The LLM agent comes in M10.
+Webhook with signature check and de-duplication, inbound worker (per-phone order,
+rate limit), sign-up state machine, and fixed replies by account state. Active members
+talk to the agent (`src/agent/`, Gemini free tier): tools filtered by the member's
+permissions, every write held for a Confirm/Cancel tap, names replaced by `[[M<id>]]`
+before the model sees them, quota paced through counters in the table, conversation
+kept 30 days. The dispatcher sends the utility templates in `src/whatsapp/templates.py`
+and falls back to free text inside the 24-hour window while one is not approved.
 
 ```sh
 cp .env.example .env        # fill in; never commit
@@ -33,5 +36,13 @@ uv run python -m pytest -q      # moto, fake WhatsApp and backend
 Tests never call Meta or the backend: `tests/fakes.py` has `FakeWhatsApp` and
 `FakeBackend`. `WA_GRAPH_BASE` can point the real client at a local fake Graph API
 for end-to-end runs against a real backend.
+
+Templates: `uv run python -m src.whatsapp.templates submit|status` (Meta reviews them).
+
+Evals against the real model (uses free quota, not in CI; gate: 90 %, red team 100 %):
+
+```sh
+uv run python -m evals.run [name-filter]
+```
 
 Old inbound messages (7 days) and idle sign-ups (24 h) expire by DynamoDB TTL.

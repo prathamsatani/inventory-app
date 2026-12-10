@@ -31,7 +31,7 @@ from main import create_app
 from src.config import Settings
 from src.inbound import Deps, handle
 from src.store import Store
-from tests.fakes import FakeBackend, FakeWhatsApp
+from tests.fakes import FakeBackend, FakeLLM, FakeWhatsApp
 
 APP_SECRET = "test-app-secret"
 PHONE_NUMBER_ID = "123456789"
@@ -67,6 +67,7 @@ def deps(aws):
         store=store,
         wa=FakeWhatsApp(),
         backend=FakeBackend(),
+        llm=FakeLLM(),
     )
 
 
@@ -78,7 +79,7 @@ def worker(deps):
 
 @pytest.fixture
 async def app_client(deps):
-    app = create_app(deps.settings, wa=deps.wa, backend=deps.backend)
+    app = create_app(deps.settings, wa=deps.wa, backend=deps.backend, llm=deps.llm)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bot") as c:

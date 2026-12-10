@@ -110,7 +110,7 @@ Resources:
     Type: AWS::SQS::Queue
     Properties:
       FifoQueue: true
-      VisibilityTimeout: 60  # > the processor's timeout
+      VisibilityTimeout: 720  # 6x the processor's timeout (AWS guidance)
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt InboundDeadLetters.Arn
         maxReceiveCount: 5  # backend down for a few minutes: retried, not lost
@@ -217,6 +217,7 @@ Resources:
       CodeUri: .build/bot/
       Runtime: python3.12
       Handler: src.lambdas.process
+      Timeout: 120  # agent turn: up to 6 model calls plus quota waits
       Environment:
         Variables:
           APP_ENV: production

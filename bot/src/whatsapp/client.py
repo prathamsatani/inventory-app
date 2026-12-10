@@ -19,12 +19,23 @@ BODY_MAX = 1024  # interactive body
 TEXT_MAX = 4096
 TITLE_MAX = 20  # reply button title
 MAX_BUTTONS = 3
+ROW_TITLE_MAX = 24  # list rows (design 7.8)
+ROW_DESC_MAX = 72
+MAX_ROWS = 10
+MEDIA_MAX = 5 * 1024 * 1024  # photos sent to the model (design 7.7)
 
 
 @dataclass(frozen=True)
 class Button:
     id: str  # payload we get back, e.g. "approve:12"
     title: str
+
+
+@dataclass(frozen=True)
+class Row:
+    id: str
+    title: str
+    description: str = ""
 
 
 class WhatsAppError(Exception):
@@ -42,6 +53,20 @@ class WhatsApp(Protocol):
     ) -> str: ...
 
     async def mark_read(self, wa_message_id: str) -> None: ...
+
+    async def send_list(
+        self, phone: str, body: str, button: str, rows: list[Row]
+    ) -> str: ...
+
+    async def download_media(self, media_id: str) -> tuple[bytes, str]: ...
+
+    async def send_document(
+        self, phone: str, data: bytes, filename: str, mime: str, caption: str = ""
+    ) -> str: ...
+
+    async def send_template(
+        self, phone: str, name: str, params: list[str], payloads: list[str]
+    ) -> str: ...
 
 
 def _to(phone: str) -> str:
@@ -82,12 +107,77 @@ def buttons_payload(phone: str, body: str, buttons: list[Button]) -> dict:
     }
 
 
+def list_payload(phone: str, body: str, button: str, rows: list[Row]) -> dict:
+    if not 1 <= len(rows) <= MAX_ROWS:
+        raise ValueError("WhatsApp lists take 1 to 10 rows")
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": _to(phone),
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "body": {"text": body[:BODY_MAX]},
+            "action": {
+                "button": button[:TITLE_MAX],
+                "sections": [
+                    {
+                        "rows": [
+                            {
+                                "id": r.id,
+                                "title": r.title[:ROW_TITLE_MAX],
+                                **(
+                                    {"description": r.description[:ROW_DESC_MAX]}
+                                    if r.description
+                                    else {}
+                                ),
+                            }
+                            for r in rows
+                        ]
+                    }
+                ],
+            },
+        },
+    }
+
+
+def template_payload(
+    phone: str, name: str, language: str, params: list[str], payloads: list[str]
+) -> dict:
+    components: list[dict] = []
+    if params:
+        components.append(
+            {
+                "type": "body",
+                "parameters": [{"type": "text", "text": p} for p in params],
+            }
+        )
+    for i, payload in enumerate(payloads):
+        components.append(
+            {
+                "type": "button",
+                "sub_type": "quick_reply",
+                "index": str(i),
+                "parameters": [{"type": "payload", "payload": payload}],
+            }
+        )
+    return {
+        "messaging_product": "whatsapp",
+        "to": _to(phone),
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language},
+            "components": components,
+        },
+    }
+
+
 class CloudWhatsApp:
     def __init__(self, settings: Settings, http: httpx.AsyncClient | None = None):
-        self._url = (
-            f"{settings.wa_graph_base}/{settings.wa_graph_version}"
-            f"/{settings.wa_phone_number_id}/messages"
-        )
+        self._base = f"{settings.wa_graph_base}/{settings.wa_graph_version}"
+        self._number = f"{self._base}/{settings.wa_phone_number_id}"
+        self._url = f"{self._number}/messages"
         self._http = http or httpx.AsyncClient(timeout=15.0)
         self._headers = {
             "Authorization": f"Bearer {settings.wa_access_token.get_secret_value()}"
@@ -97,10 +187,18 @@ class CloudWhatsApp:
         await self._http.aclose()
 
     async def _post(self, payload: dict) -> dict:
+        return await self._request("POST", self._url, json=payload)
+
+    async def _request(self, method: str, url: str, **kw) -> dict:
         try:
-            r = await self._http.post(self._url, json=payload, headers=self._headers)
+            r = await self._http.request(method, url, headers=self._headers, **kw)
         except httpx.HTTPError as e:
             raise WhatsAppError(0, type(e).__name__) from None
+        self._check(r)
+        return r.json()
+
+    @staticmethod
+    def _check(r: httpx.Response) -> None:
         if r.status_code >= 400:
             # Meta's error object (code, message) holds no secrets of ours.
             try:
@@ -109,7 +207,6 @@ class CloudWhatsApp:
             except ValueError:
                 detail = r.text[:300]
             raise WhatsAppError(r.status_code, detail)
-        return r.json()
 
     async def _send(self, payload: dict) -> str:
         try:
@@ -138,5 +235,57 @@ class CloudWhatsApp:
                 "status": "read",
                 "message_id": wa_message_id,
                 "typing_indicator": {"type": "text"},
+            }
+        )
+
+    async def send_list(
+        self, phone: str, body: str, button: str, rows: list[Row]
+    ) -> str:
+        return await self._send(list_payload(phone, body, button, rows))
+
+    async def send_template(
+        self, phone: str, name: str, params: list[str], payloads: list[str]
+    ) -> str:
+        from src.whatsapp.templates import LANGUAGE
+
+        return await self._send(
+            template_payload(phone, name, LANGUAGE, params, payloads)
+        )
+
+    async def download_media(self, media_id: str) -> tuple[bytes, str]:
+        """A photo the user sent: look up its URL, then fetch it with our token. Kept
+        in memory only (design 7.7)."""
+        meta = await self._request("GET", f"{self._base}/{media_id}")
+        if int(meta.get("file_size") or 0) > MEDIA_MAX:
+            raise WhatsAppError(413, "media too large")
+        try:
+            r = await self._http.get(meta["url"], headers=self._headers)
+        except (httpx.HTTPError, KeyError) as e:
+            raise WhatsAppError(0, type(e).__name__) from None
+        self._check(r)
+        if len(r.content) > MEDIA_MAX:
+            raise WhatsAppError(413, "media too large")
+        return r.content, meta.get("mime_type") or "image/jpeg"
+
+    async def send_document(
+        self, phone: str, data: bytes, filename: str, mime: str, caption: str = ""
+    ) -> str:
+        """Upload a file to Meta, then send it as a document message (design 7.8)."""
+        up = await self._request(
+            "POST",
+            f"{self._number}/media",
+            data={"messaging_product": "whatsapp", "type": mime},
+            files={"file": (filename, data, mime)},
+        )
+        document: dict = {"id": up["id"], "filename": filename}
+        if caption:
+            document["caption"] = caption[:BODY_MAX]
+        return await self._send(
+            {
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": _to(phone),
+                "type": "document",
+                "document": document,
             }
         )

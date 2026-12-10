@@ -4,7 +4,7 @@ from src import texts
 from src.backend import BackendUnavailable
 from src.inbound import handle
 from tests.conftest import make_settings, message, receive, say, tap
-from tests.fakes import ADMIN_PERMS
+from tests.fakes import ADMIN_PERMS, FAKE_REPLY
 
 ADMIN = "+15553330001"
 ADMIN2 = "+15553330002"
@@ -33,10 +33,11 @@ async def test_deactivated_gets_fixed_reply(deps, worker):
     assert r.body == texts.DEACTIVATED
 
 
-async def test_active_member_gets_coming_soon_until_m10(deps, worker):
+async def test_active_member_talks_to_the_agent(deps, worker):
     deps.backend.add(MEMBER)
     [r] = await say(deps, worker, MEMBER, "add 2 rice")
-    assert r.body == texts.COMING_SOON
+    assert r.body == FAKE_REPLY
+    assert "add 2 rice" in deps.llm.last_text()
 
 
 async def test_voice_message_gets_not_supported(deps, worker):
@@ -121,24 +122,8 @@ async def test_approving_a_vanished_request(deps, worker):
 async def test_malformed_button_payload_is_not_a_decision(deps, worker):
     deps.backend.add(ADMIN, perms=ADMIN_PERMS)
     [r] = await tap(deps, worker, ADMIN, "approve:abc")
-    assert r.body == texts.COMING_SOON
+    assert r.body == texts.EXPIRED
     assert "decide_join" not in deps.backend.calls
-
-
-async def test_admin_message_shows_waiting_join_requests(deps, worker):
-    _, new = _pending_request(deps)
-    replies = await say(deps, worker, ADMIN, "hi")
-    assert replies[0].body == texts.JOIN_REQUESTS_WAITING_ONE
-    assert replies[1].body.startswith("Priya Shah (+15553330009) wants to join")
-    assert "outside the EEA, the UK and Switzerland" in replies[1].body
-    assert replies[1].payloads == [f"approve:{new.id}", f"deny:{new.id}"]
-    assert replies[2].body == texts.COMING_SOON
-
-
-async def test_admin_with_nothing_waiting_gets_just_the_reply(deps, worker):
-    deps.backend.add(ADMIN, perms=ADMIN_PERMS)
-    replies = await say(deps, worker, ADMIN, "hi")
-    assert [r.body for r in replies] == [texts.COMING_SOON]
 
 
 # --- rate limit (NFR-SEC-11) ---
@@ -151,7 +136,7 @@ async def test_rate_limit_warns_once_then_ignores(deps):
     for _ in range(6):
         await receive(deps, worker, MEMBER, body="hi")
     bodies = [s.body for s in deps.wa.to(MEMBER)]
-    assert bodies == [texts.COMING_SOON] * 3 + [texts.SLOW_DOWN]
+    assert bodies == [FAKE_REPLY] * 3 + [texts.SLOW_DOWN]
     assert deps.backend.calls.count("identify") == 3
 
 
@@ -177,7 +162,7 @@ async def test_backend_down_leaves_the_message_for_a_retry(deps):
     assert deps.wa.sent == []
     deps.backend.down = False
     await handle(deps, msg)
-    assert [s.body for s in deps.wa.to(MEMBER)] == [texts.COMING_SOON]
+    assert [s.body for s in deps.wa.to(MEMBER)] == [FAKE_REPLY]
 
 
 async def test_unexpected_error_apologises_and_moves_on(deps, monkeypatch):
