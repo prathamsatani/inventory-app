@@ -1,10 +1,10 @@
-"""Minimal notification dispatcher for M9 (design 7.10; decision of 2026-12-03).
+"""Notification dispatcher (design 7.10; decision of 2026-12-03).
 
 Claims notifications from /internal/outbox and, while the recipient's 24-hour window
-is open, sends them as free-form messages: Approve/Deny buttons for join requests,
-the welcome text for approvals, plain text for everything else. With the window
-closed it reports failed (outside_window_no_template); M11 sends approved utility
-templates there instead.
+sends the matching utility template (templates.py). If Meta refuses it (not approved
+yet) and the recipient's 24-hour window is open, it sends free-form text instead:
+Approve/Deny buttons for join requests, the welcome text for approvals, the plain
+message otherwise.
 """
 
 import asyncio
@@ -17,6 +17,7 @@ from src import texts
 from src.backend import ApiError, BackendUnavailable
 from src.inbound import Deps, join_request_message
 from src.logutil import mask
+from src.whatsapp import templates
 from src.whatsapp.client import Button, WhatsAppError
 
 log = logging.getLogger("bot.outbound")
@@ -84,8 +85,26 @@ class Dispatcher:
 
     async def deliver(self, item: dict[str, Any]) -> None:
         phone = item["recipient"]["phone"]
+        tpl = templates.BY_TYPE.get(item.get("type"))
+        params = tpl and templates.parameters(item, self.deps.settings.currency)
+        if params is not None and tpl:
+            # Approved template first: it works with the window closed, and costs
+            # nothing inside it. Not approved yet (or paused): Meta refuses it and we
+            # fall back to free text below, which needs the window.
+            try:
+                wa_id = await self.deps.wa.send_template(
+                    phone, tpl.name, params, templates.button_payloads(item)
+                )
+            except WhatsAppError as e:
+                log.info("template %s refused (%s); trying free text", tpl.name, e)
+                template_error = e.detail or str(e.status)
+            else:
+                await self._report(item["id"], "sent", wa_message_id=wa_id)
+                return
+        else:
+            template_error = OUTSIDE_WINDOW
         if not await self.window_open(phone):
-            await self._report(item["id"], "failed", error=OUTSIDE_WINDOW)
+            await self._report(item["id"], "failed", error=template_error)
             return
         body, buttons = render(item)
         try:

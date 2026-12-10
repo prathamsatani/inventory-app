@@ -4,7 +4,7 @@ from src import texts
 from src.outbound import OUTSIDE_WINDOW, Dispatcher, render
 from src.whatsapp.client import WhatsAppError
 from tests.conftest import say, tap
-from tests.fakes import ADMIN_PERMS
+from tests.fakes import ADMIN_PERMS, FAKE_REPLY
 
 ADMIN = "+15554440001"
 NEW = "+15554440009"
@@ -147,4 +147,45 @@ async def test_sign_up_approval_and_welcome_end_to_end(deps, worker):
     assert [r[1] for r in deps.backend.results] == ["sent", "sent"]
 
     [r] = await say(deps, worker, NEW, "hi again")
-    assert r.body == texts.COMING_SOON
+    assert r.body == FAKE_REPLY
+
+
+# --- templates (design 7.10) ---
+
+CART = _item("cart.created", data={"cart": "Weekly groceries", "by": "Ann Admin"})
+
+
+async def test_approved_template_goes_out_with_the_window_closed(deps):
+    deps.wa.approved.add("cart_opened")
+    await Dispatcher(deps).deliver(CART)
+    [sent] = deps.wa.sent
+    assert sent.template == ("cart_opened", ["Weekly groceries"], ["show_cart"])
+    assert deps.backend.results == [(7, "sent", sent.id, None)]
+
+
+async def test_unapproved_template_falls_back_to_text_inside_the_window(deps):
+    await _window(deps, ADMIN, hours_ago=1)
+    await Dispatcher(deps).deliver(CART)
+    [sent] = deps.wa.sent
+    assert sent.template is None and sent.body == "plain message"
+
+
+async def test_unapproved_template_outside_the_window_reports_metas_error(deps):
+    await Dispatcher(deps).deliver(CART)
+    assert deps.wa.sent == []
+    assert deps.backend.results == [(7, "failed", None, "template not approved")]
+
+
+async def test_join_request_template_carries_approve_deny_payloads(deps):
+    deps.wa.approved.add("join_requested")
+    item = _item(
+        "member.join_requested",
+        data={"name": "Priya Shah", "phone": NEW, "user_id": 2},
+    )
+    await Dispatcher(deps).deliver(item)
+    [sent] = deps.wa.sent
+    assert sent.template == (
+        "join_requested",
+        ["Priya Shah", NEW],
+        ["approve:2", "deny:2"],
+    )
