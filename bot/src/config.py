@@ -37,11 +37,19 @@ class Settings(BaseSettings):
     # Overridable so a local fake Meta can stand in (end-to-end checks without Meta).
     wa_graph_base: str = "https://graph.facebook.com"
 
-    # Gemini (M10; unused in M9)
+    # Gemini (design 7.4)
     gemini_api_key: SecretStr | None = None
     llm_provider: str = "gemini"
     llm_model: str = "gemini-3.5-flash-lite"
     llm_fallback_model: str = "gemini-3.8-flash"
+    # Free-tier limits from AI Studio (requests per minute / per day), design 7.12.
+    # Input tokens per minute are not paced: household prompts stay far below them.
+    llm_rpm: int = 15
+    llm_rpd: int = 500
+    llm_fallback_rpm: int = 5
+    llm_fallback_rpd: int = 20
+    llm_max_calls: int = 6  # model calls per user message (7.4)
+    llm_timeout_seconds: float = 25.0
 
     # Household
     household_timezone: str = "UTC"

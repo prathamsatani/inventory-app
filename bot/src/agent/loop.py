@@ -1,0 +1,386 @@
+"""Agent loop (design 7.4), confirmation gate (7.6) and conversation memory (7.9).
+
+One run per text or photo from an active member. The conversation is stored in
+Gemini's own format and only appended to, so thought signatures stay valid. Write
+tools never change anything here: their checked calls are held as one pending action,
+the member gets a summary written by code with Confirm / Cancel, and only a Confirm
+replays exactly those calls.
+"""
+
+import asyncio
+import base64
+import logging
+import re
+import time
+import uuid
+from dataclasses import asdict
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
+
+from src import texts
+from src.agent import tools as T
+from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
+from src.agent.prompt import SYSTEM_PROMPT
+from src.agent.pseudonyms import Names
+from src.backend import ApiError, BackendUnavailable, Identity
+from src.whatsapp.client import MAX_BUTTONS, TITLE_MAX, Button, Row
+
+if TYPE_CHECKING:
+    from src.inbound import Deps
+
+log = logging.getLogger("bot.agent")
+
+ACTION_TTL = 600  # a confirmation is valid for 10 minutes (7.6)
+MAX_ENTRIES = 40  # then a new conversation starts (7.9)
+MAX_DOC = 300_000  # bytes; DynamoDB items stop at 400 KB
+PHOTO_PLACEHOLDER = "[The member sent a photo here.]"
+
+
+class Run:
+    """Handles one message for one active member."""
+
+    def __init__(self, deps: "Deps", phone: str, who: Identity):
+        self.deps, self.phone, self.who = deps, phone, who
+        self.token = who.token
+        self.settings = deps.settings
+
+    # --- backend access with the member's token ---------------------------------------
+
+    async def api(self, method: str, path: str, **kw) -> Any:
+        try:
+            return await self.deps.backend.call(method, path, token=self.token, **kw)
+        except ApiError as e:
+            if e.status != 401:
+                raise
+            # The 10-minute token ran out mid-conversation: identify once more (7.12).
+            fresh = await self.deps.backend.identify(self.phone)
+            if fresh.state != "active" or not fresh.token:
+                raise
+            self.token = fresh.token
+            return await self.deps.backend.call(method, path, token=self.token, **kw)
+
+    def ctx(self) -> T.Ctx:
+        return T.Ctx(
+            api=self.api,
+            who=self.who,
+            currency=self.settings.currency,
+            send_document=self._send_document,
+            send_console_link=self._send_console_link,
+        )
+
+    async def _send_document(self, data: bytes, filename: str, caption: str) -> None:
+        await self.deps.wa.send_document(
+            self.phone, data, filename, "text/csv", caption
+        )
+
+    async def _send_console_link(self) -> None:
+        link = await self.api("POST", "/auth/console-setup/link")
+        await self.deps.wa.send_text(
+            self.phone,
+            texts.CONSOLE_LINK.format(
+                minutes=link.get("expires_in_minutes", 30), url=link["url"]
+            ),
+        )
+
+    # --- conversation -------------------------------------------------------------------
+
+    def load(self) -> dict | None:
+        doc = self.deps.store.conversation(self.phone)
+        if not doc:
+            return None
+        idle = (
+            time.time() - doc.get("last", 0) > self.settings.session_idle_minutes * 60
+        )
+        if idle or len(doc["contents"]) >= MAX_ENTRIES:
+            return None
+        return doc
+
+    async def context_text(self, names: Names) -> str:
+        """Per-conversation facts, sent as the first part of the first user turn so
+        the system instruction is the same for everyone (7.4)."""
+        tz = ZoneInfo(self.settings.household_timezone)
+        today = datetime.now(tz).strftime("%A %Y-%m-%d")
+        me = names.remember(self.who.user_id or 0, self.who.fname or "")
+        try:
+            cart = await self.ctx().cart()
+        except (ApiError, BackendUnavailable):
+            cart = None
+        open_cart = (
+            f"Open cart: {cart.get('title') or 'untitled'} (cart_id {cart['id']})."
+            if cart
+            else "No cart is open."
+        )
+        return (
+            f"[Context from the app, not from the member] You are talking to you "
+            f"({me}), role {self.who.role}. Today is {today} "
+            f"({self.settings.household_timezone}). {open_cart}"
+        )
+
+    def save(self, doc: dict) -> None:
+        for c in doc["contents"]:  # photos are kept only for the run that used them
+            c["parts"] = [
+                {"text": PHOTO_PLACEHOLDER} if "inline_data" in p else p
+                for p in c.get("parts", [])
+            ]
+        doc["last"] = int(time.time())
+        if len(str(doc)) > MAX_DOC:
+            self.deps.store.delete_conversation(self.phone)
+            return
+        self.deps.store.save_conversation(self.phone, doc)
+
+    @staticmethod
+    def append(doc: dict, role: str, parts: list[dict]) -> None:
+        """Keep turns alternating: a user turn right after a user turn (an unanswered
+        confirmation, say) first gets a short model turn."""
+        last = doc["contents"][-1]["role"] if doc["contents"] else None
+        if role == "user" and last == "user":
+            doc["contents"].append(
+                {"role": "model", "parts": [{"text": "(Nothing was changed.)"}]}
+            )
+        doc["contents"].append({"role": role, "parts": parts})
+
+    # --- entry points ---------------------------------------------------------------------
+
+    async def message(self, text: str, photo: tuple[bytes, str] | None = None) -> None:
+        waiting = self.deps.store.action(self.phone)
+        word = text.strip().lower().rstrip("!. ")
+        if waiting and not photo and word in texts.YES_WORDS:
+            await self.decide(waiting["id"], confirm=True)
+            return
+        if waiting and not photo and word in texts.NO_NO_WORDS:
+            await self.decide(waiting["id"], confirm=False)
+            return
+        if waiting:  # any other message cancels it and is handled as new (FR-BOT-4)
+            self.deps.store.decide_action(self.phone, waiting["id"], "cancelled")
+        if not photo and word in texts.START_OVER_WORDS:
+            self.deps.store.delete_conversation(self.phone)
+            await self.deps.wa.send_text(self.phone, texts.STARTED_OVER)
+            return
+
+        doc = self.load()
+        names = Names(doc["names"] if doc else None)
+        parts: list[dict] = []
+        if doc is None:
+            doc = {
+                "model": self.settings.llm_model,
+                "contents": [],
+                "started": int(time.time()),
+            }
+            parts.append({"text": await self.context_text(names)})
+        if photo:
+            data, mime = photo
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": mime,
+                        "data": base64.b64encode(data).decode(),
+                    }
+                }
+            )
+        if text.strip():
+            parts.append({"text": text.strip()[:4000]})
+        self.user_parts = [
+            p for p in parts if not p.get("text", "").startswith("[Context")
+        ]
+        self.append(doc, "user", parts)
+        try:
+            await self.loop(doc, names)
+        finally:
+            doc["names"] = names.known
+            self.save(doc)
+
+    async def loop(self, doc: dict, names: Names) -> None:
+        wa, llm, s = self.deps.wa, self.deps.llm, self.settings
+        if llm is None:
+            await wa.send_text(self.phone, texts.LLM_DOWN)
+            return
+        declarations = [t.declaration() for t in T.available(self.who)]
+        ctx = self.ctx()
+        for _ in range(s.llm_max_calls):
+            try:
+                reply: Reply = await llm.generate(
+                    doc["model"], SYSTEM_PROMPT, doc["contents"], declarations
+                )
+            except QuotaExhausted:
+                if doc["model"] == s.llm_fallback_model:
+                    log.warning("free tier exhausted on both models")
+                    await wa.send_text(self.phone, texts.QUOTA_OUT)
+                    return
+                # A conversation stays on its model (thought signatures), so the
+                # fallback starts over with just this message.
+                log.warning("quota exhausted on %s; using the fallback", doc["model"])
+                doc["model"] = s.llm_fallback_model
+                doc["contents"] = [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": await self.context_text(names)},
+                            *self.user_parts,
+                        ],
+                    }
+                ]
+                continue
+            except LlmUnavailable:
+                await wa.send_text(self.phone, texts.LLM_DOWN)
+                return
+            if reply.blocked or reply.content is None:
+                await wa.send_text(self.phone, texts.BLOCKED)
+                return
+            doc["contents"].append(reply.content)
+            if not reply.calls:
+                text = whatsapp_format(names.restore(reply.text))
+                await wa.send_text(self.phone, text or texts.STUCK)
+                return
+
+            responses, planned, choose = await self.run_calls(ctx, names, reply)
+            doc["contents"].append({"role": "user", "parts": responses})
+            if planned:
+                await self.hold(planned)
+                return
+            if choose:
+                await self.choose(doc, names, choose)
+                return
+        await wa.send_text(self.phone, texts.STUCK)
+
+    async def run_calls(
+        self, ctx: T.Ctx, names: Names, reply: Reply
+    ) -> tuple[list[dict], list[T.Planned], dict | None]:
+        planned: list[T.Planned] = []
+        choose: dict | None = None
+
+        async def one(call) -> dict:
+            nonlocal choose
+            tool = T.TOOLS.get(call.name)
+            if tool is None or not tool.allowed(self.who):
+                return {"error": "That tool isn't available."}
+            try:
+                if tool.kind == "ui":
+                    choose = call.args
+                    return {"status": "shown_to_user; wait for their pick"}
+                result = await tool.fn(ctx, call.args)
+                if tool.kind == "write":
+                    planned.append(result)
+                    return {"status": "awaiting_confirmation"}
+                return names.scrub(result)
+            except T.ToolError as e:
+                return {"error": str(e)}
+            except ApiError as e:
+                return {"error": T.explain(e)}
+            except (TypeError, ValueError, KeyError):
+                log.exception("tool %s failed on its arguments", call.name)
+                return {"error": "Those details didn't work. Please check them."}
+
+        # Read tools run in parallel; writes are only checks, so they can too.
+        results = await asyncio.gather(*(one(c) for c in reply.calls))
+        responses = [
+            {
+                "function_response": {
+                    **({"id": c.id} if c.id else {}),
+                    "name": c.name,
+                    "response": r,
+                }
+            }
+            for c, r in zip(reply.calls, results, strict=True)
+        ]
+        return responses, planned, choose
+
+    # --- the gate -----------------------------------------------------------------------
+
+    async def hold(self, planned: list[T.Planned]) -> None:
+        action = {
+            "id": uuid.uuid4().hex[:12],
+            "calls": [asdict(p) for p in planned],
+            "expires_at": int(time.time()) + ACTION_TTL,
+        }
+        self.deps.store.save_action(self.phone, action)
+        if len(planned) == 1:
+            body = texts.CONFIRM_ASK.format(summary=planned[0].summary + ".")
+        else:
+            body = texts.CONFIRM_MANY.format(
+                lines="\n".join(f"- {p.summary}" for p in planned)
+            )
+        await self.deps.wa.send_buttons(
+            self.phone,
+            body,
+            [
+                Button(f"confirm:{action['id']}", texts.BTN_CONFIRM),
+                Button(f"cancel:{action['id']}", texts.BTN_CANCEL),
+            ],
+        )
+
+    async def decide(self, action_id: str, confirm: bool) -> None:
+        """A Confirm / Cancel tap or a yes / no word. The conditional update makes a
+        double tap run once (7.6)."""
+        act = self.deps.store.decide_action(
+            self.phone, action_id, "confirmed" if confirm else "cancelled"
+        )
+        if act is None:
+            await self.deps.wa.send_text(self.phone, texts.EXPIRED)
+            return
+        if not confirm:
+            await self._report(texts.CANCELLED)
+            return
+        done, failed = [], []
+        for call in act["calls"]:
+            try:
+                await self.api(call["method"], call["path"], json=call["body"])
+                done.append(call["done"])
+            except ApiError as e:
+                failed.append(f"{call['summary']} — {T.explain(e)}")
+            except BackendUnavailable:
+                failed.append(f"{call['summary']} — {texts.ERRORS['server']}")
+        if not failed:
+            msg = texts.DONE.format(lines=".\n".join(done))
+        elif done:
+            msg = texts.PARTLY_DONE.format(
+                done="; ".join(done), failed="\n".join(failed)
+            )
+        else:
+            msg = texts.NOT_DONE.format(failed="\n".join(failed))
+        await self._report(msg)
+
+    async def _report(self, msg: str) -> None:
+        """Send the result and record it as a model turn, so the next message knows
+        what happened."""
+        await self.deps.wa.send_text(self.phone, msg)
+        doc = self.load()
+        if doc is not None:
+            self.append(doc, "model", [{"text": msg}])
+            self.save(doc)
+
+    async def choose(self, doc: dict, names: Names, args: dict) -> None:
+        options = [o for o in (args.get("options") or []) if o.get("title")][:10]
+        question = whatsapp_format(names.restore(str(args.get("question") or "")))
+        if not options:
+            await self.deps.wa.send_text(self.phone, question or texts.STUCK)
+            return
+        doc["options"] = [names.restore(str(o["title"])) for o in options]
+        titles = doc["options"]
+        if len(options) <= MAX_BUTTONS and all(len(t) <= TITLE_MAX for t in titles):
+            await self.deps.wa.send_buttons(
+                self.phone,
+                question or "Which one?",
+                [Button(f"pick:{i}", t) for i, t in enumerate(titles)],
+            )
+        else:
+            await self.deps.wa.send_list(
+                self.phone,
+                question or "Which one?",
+                texts.CHOOSE_BUTTON,
+                [
+                    Row(f"pick:{i}", t, names.restore(str(o.get("description") or "")))
+                    for i, (t, o) in enumerate(zip(titles, options, strict=True))
+                ],
+            )
+
+    def picked(self, index: int) -> str | None:
+        doc = self.deps.store.conversation(self.phone) or {}
+        options = doc.get("options") or []
+        return options[index] if 0 <= index < len(options) else None
+
+
+def whatsapp_format(text: str) -> str:
+    """Markdown bold to WhatsApp bold; headings to plain lines."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
+    return re.sub(r"(?m)^#{1,6}\s*", "", text).strip()
