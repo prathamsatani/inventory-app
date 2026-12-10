@@ -21,6 +21,10 @@ CONFIRM_JOIN = (
 )
 JOIN_SENT = "Thanks! I've asked the Admins. I'll message you when you're in."
 JOIN_ALREADY = "You've already asked to join. I'll message you once an Admin decides."
+FORM_NAME_INVALID = (
+    "Sorry, I couldn't read that as a name. Please fill in the form again, or type "
+    'your first and last name, for example "Priya Shah".'
+)
 TYPE_PLEASE = "Please type your answer as a text message."
 
 BTN_USE_PROFILE = 'Use "{name}"'
@@ -57,6 +61,7 @@ DONE = "Done. {lines}."
 PARTLY_DONE = "Done: {done}.\nNot done: {failed}"
 NOT_DONE = "That didn't work: {failed}"
 CHOOSE_BUTTON = "Choose"
+FORM_PROBLEM = "That form didn't go through: {problem} Here it is again."
 CONSOLE_LINK = (
     "Here's your one-time link to set up the web console (valid for {minutes} "
     "minutes):\n{url}"

@@ -109,6 +109,18 @@ def message(phone: str, kind: str = "text", ts: int | None = None, **content) ->
                 "title": content.get("title", "x"),
             },
         }
+    elif kind == "form":  # a submitted WhatsApp form
+        m["type"] = "interactive"
+        m["interactive"] = {
+            "type": "nfm_reply",
+            "nfm_reply": {
+                "name": "flow",
+                "body": "Sent",
+                "response_json": json.dumps(
+                    {"flow_token": content["form"], **content["answers"]}
+                ),
+            },
+        }
     else:
         m[kind] = content
     return m
@@ -171,6 +183,13 @@ async def say(deps, worker, phone, body, **kw):
     """Send a text, return the bot's replies to it."""
     before = len(deps.wa.sent)
     await receive(deps, worker, phone, body=body, **kw)
+    return [s for s in deps.wa.sent[before:] if s.phone == phone]
+
+
+async def submit(deps, worker, phone, form, **answers):
+    """Submit a form, return the bot's replies to it."""
+    before = len(deps.wa.sent)
+    await receive(deps, worker, phone, "form", form=form, answers=answers)
     return [s for s in deps.wa.sent[before:] if s.phone == phone]
 
 

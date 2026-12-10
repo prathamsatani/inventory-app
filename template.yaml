@@ -26,6 +26,11 @@ Parameters:
   WaAccessToken: {Type: String, NoEcho: true}
   WaVerifyToken: {Type: String, NoEcho: true}
   GeminiApiKey: {Type: String, NoEcho: true, Default: ""}
+  WaForms:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: WhatsApp forms; "true" only after `python -m src.forms publish` (bot/README.md).
   HouseholdTimezone: {Type: String, Default: UTC}
   AlertEmail:
     Type: String
@@ -220,6 +225,7 @@ Resources:
       Timeout: 120  # agent turn: up to 6 model calls plus quota waits
       Environment:
         Variables:
+          WA_FORMS: !Ref WaForms
           APP_ENV: production
           BOT_TABLE: !Ref BotTable
           API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl

@@ -45,6 +45,7 @@ class Ctx:
     currency: str
     send_document: Callable[[bytes, str, str], Awaitable[None]] | None = None
     send_console_link: Callable[[], Awaitable[None]] | None = None
+    send_form: Callable[[str, Json], Awaitable[None]] | None = None  # None: forms off
     _cart: Json | None = None
     _cart_loaded: bool = False
 
@@ -679,6 +680,94 @@ async def resolve_request(ctx: Ctx, a: Json) -> Planned:
     )
 
 
+def _product_fields(a: Json) -> tuple[Json, str, float]:
+    """(body without the shop, name, price) for a new catalog product."""
+    name = str(a.get("name") or "").strip()[:150]
+    if not name:
+        raise ToolError("The new product needs a name.")
+    try:
+        price = float(a.get("price"))
+    except (TypeError, ValueError):
+        raise ToolError("The new product needs a price.") from None
+    product: Json = {"name": name, "price": f"{price:.2f}"}
+    product.update({k: str(a[k]).strip() for k in ("url", "sku") if a.get(k)})
+    return product, name, price
+
+
+async def _vendors(ctx: Ctx) -> list[Json]:
+    return (await ctx.api("GET", "/vendors", params={"limit": 200}))["items"]
+
+
+async def _vendor(ctx: Ctx, vendor_id: Any) -> Json:
+    try:
+        vid = int(vendor_id)
+    except (TypeError, ValueError):
+        raise ToolError("Say which shop sells it.") from None
+    v = next((v for v in await _vendors(ctx) if v["id"] == vid), None)
+    if v is None:
+        raise ToolError("That shop isn't in the catalog.")
+    return v
+
+
+@tool(
+    "add_product",
+    "write",
+    "Add a new product to the catalog, at a shop already in the catalog.",
+    obj(
+        ("name", "price", "vendor_id"),
+        name=STR,
+        price=MONEY,
+        vendor_id=INT,
+        url=STR,
+        sku=STR,
+    ),
+    perm="catalog:manage",
+)
+async def add_product(ctx: Ctx, a: Json) -> Planned:
+    product, name, price = _product_fields(a)
+    v = await _vendor(ctx, a.get("vendor_id"))
+    return Planned(
+        "POST",
+        "/products",
+        {**product, "vendor_id": v["id"]},
+        f"Add {name} at {v['name']} for {ctx.money(price)} to the catalog",
+        f"Added {name} to the catalog",
+    )
+
+
+# A form per tool of the same name (src/forms.py), with the permission it needs.
+FORMS = {"request_item": "request:create", "add_product": "catalog:manage"}
+
+
+async def form_data(ctx: Ctx, name: str) -> Json:
+    """What a form shows that changes: the shop list for add_product."""
+    if name != "add_product":
+        return {}
+    vendors = [v for v in await _vendors(ctx) if v.get("is_active", True)]
+    if not vendors:
+        raise ToolError("There are no shops in the catalog yet. Add one first.")
+    return {"vendors": [{"id": str(v["id"]), "title": v["name"][:30]} for v in vendors]}
+
+
+@tool(
+    "open_form",
+    "read",
+    "Send a form to fill in, instead of asking for the details one by one. "
+    "request_item: ask an Admin for something not in the catalog. add_product: add a "
+    "product to the catalog. Then say in one short line that the form is below.",
+    obj(("form",), form={"type": "string", "enum": list(FORMS)}),
+    allowed=lambda who: any(who.can(p) for p in FORMS.values()),
+)
+async def open_form(ctx: Ctx, a: Json) -> Json:
+    name = str(a.get("form") or "")
+    if name not in FORMS or not ctx.who.can(FORMS[name]):
+        raise ToolError("That form isn't available.")
+    if ctx.send_form is None:
+        raise ToolError("Forms aren't available. Ask for the details in the chat.")
+    await ctx.send_form(name, await form_data(ctx, name))
+    return {"status": "form_sent"}
+
+
 @tool(
     "resolve_request_new_product",
     "write",
@@ -698,20 +787,9 @@ async def resolve_request(ctx: Ctx, a: Json) -> Planned:
 )
 async def resolve_request_new_product(ctx: Ctx, a: Json) -> Planned:
     cart, r = await _pending(ctx, a.get("request_id"))
-    name = str(a.get("name") or "").strip()[:150]
-    if not name:
-        raise ToolError("The new product needs a name.")
-    try:
-        price = float(a.get("price"))
-    except (TypeError, ValueError):
-        raise ToolError("The new product needs a price.") from None
-    product: Json = {"name": name, "price": f"{price:.2f}"}
-    product.update({k: str(a[k]).strip() for k in ("url", "sku") if a.get(k)})
+    product, name, price = _product_fields(a)
     if a.get("vendor_id"):
-        vendors = (await ctx.api("GET", "/vendors", params={"limit": 200}))["items"]
-        v = next((v for v in vendors if v["id"] == int(a["vendor_id"])), None)
-        if v is None:
-            raise ToolError("That shop isn't in the catalog.")
+        v = await _vendor(ctx, a["vendor_id"])
         product["vendor_id"], shop = v["id"], v["name"]
     elif str(a.get("new_vendor_name") or "").strip():
         shop = str(a["new_vendor_name"]).strip()[:100]

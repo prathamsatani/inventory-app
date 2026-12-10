@@ -1,16 +1,19 @@
 """Sign-up state machine for unknown numbers (design 7.3). Plain code, no LLM.
 
 (first message) -> NAME -> [LNAME] -> CONFIRM -> POST /internal/join
+
+With forms on, the greeting is the join form (src/forms.py) instead; typing a name
+still works, and a submitted form joins at once (its opt-in replaces CONFIRM).
 """
 
 import re
 import time
 
-from src import texts
+from src import forms, texts
 from src.backend import ApiError, Backend
 from src.store import ONBOARDING_IDLE, Onboarding, Store
 from src.whatsapp.client import TITLE_MAX, Button, WhatsApp
-from src.whatsapp.webhook import BUTTON, TEXT
+from src.whatsapp.webhook import BUTTON, FORM, TEXT
 
 NAME, LNAME, CONFIRM = "name", "lname", "confirm"
 PART_MAX = 50  # backend JoinIn: fname/lname 1..50
@@ -61,12 +64,16 @@ async def handle(
     kind: str,
     value: str,
     profile_name: str | None,
+    forms_on: bool = False,
 ) -> None:
+    if kind == FORM:
+        await _on_form(store, wa, backend, phone, value)
+        return
     row = store.onboarding(phone)
     if row is not None and row.updated_at < time.time() - ONBOARDING_IDLE:
         row = None  # idle for a day: start again (TTL removes the old row later)
     if row is None:
-        await _greet(store, wa, phone, profile_name)
+        await _greet(store, wa, phone, profile_name, forms_on)
         return
 
     if kind not in (TEXT, BUTTON):
@@ -85,11 +92,16 @@ async def handle(
     store.save_onboarding(row)
 
 
-async def _greet(store: Store, wa: WhatsApp, phone: str, profile_name: str | None):
+async def _greet(
+    store: Store, wa: WhatsApp, phone: str, profile_name: str | None, forms_on: bool
+):
     parsed = parse_name(profile_name) if profile_name else None
     usable = " ".join(parsed) if parsed and parsed[1] else None
     store.save_onboarding(Onboarding(phone=phone, step=NAME, profile_name=usable))
-    if usable:
+    if forms_on:
+        fname, lname = parsed if parsed and parsed[1] else ("", "")
+        await forms.send(wa, phone, "join", {"fname": fname, "lname": lname})
+    elif usable:
         title = texts.BTN_USE_PROFILE.format(name=usable)
         if len(title) > TITLE_MAX:
             title = texts.BTN_USE_PROFILE_SHORT
@@ -164,6 +176,24 @@ async def _on_confirm(
         row.step, row.fname, row.lname = NAME, None, None
     await _prompt(wa, row)
     return False
+
+
+async def _on_form(
+    store: Store, wa: WhatsApp, backend: Backend, phone: str, raw: str
+) -> None:
+    name, answers = forms.parse(raw)
+    fname = parse_last_name(str(answers.get("fname", "")))
+    lname = parse_last_name(str(answers.get("lname", "")))
+    if name != "join" or answers.get("agree") not in (True, "true"):
+        await forms.send(wa, phone, "join", {"fname": "", "lname": ""})
+        return
+    if fname is None or lname is None:
+        await wa.send_text(phone, texts.FORM_NAME_INVALID)
+        await forms.send(wa, phone, "join", {"fname": "", "lname": ""})
+        return
+    row = Onboarding(phone=phone, step=CONFIRM, fname=fname, lname=lname)
+    if not await _join(store, wa, backend, row):
+        store.save_onboarding(row)  # 422: _join reset it to NAME and said so
 
 
 async def _join(store: Store, wa: WhatsApp, backend: Backend, row: Onboarding) -> bool:

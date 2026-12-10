@@ -20,7 +20,7 @@ from src.config import Settings
 from src.logutil import mask
 from src.store import Store
 from src.whatsapp.client import Button, WhatsApp, WhatsAppError
-from src.whatsapp.webhook import BUTTON, IGNORE, IMAGE, TEXT, VOICE, classify
+from src.whatsapp.webhook import BUTTON, FORM, IGNORE, IMAGE, TEXT, VOICE, classify
 
 log = logging.getLogger("bot.inbound")
 
@@ -100,6 +100,7 @@ async def process(deps: Deps, msg: dict[str, Any]) -> None:
             kind,
             value,
             msg["payload"].get("profile_name"),
+            deps.settings.wa_forms,
         )
     elif who.state == "pending":
         await wa.send_text(msg["phone"], texts.PENDING)
@@ -137,6 +138,8 @@ async def _active(
             await run.message(BUTTON_PROMPTS[action])
         else:
             await wa.send_text(phone, texts.EXPIRED)
+    elif kind == FORM:
+        await run.form(value)
     elif kind == VOICE:
         await wa.send_text(phone, texts.VOICE_NOT_SUPPORTED)
     elif kind == TEXT:
