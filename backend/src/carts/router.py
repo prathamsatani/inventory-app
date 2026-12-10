@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 
 from fastapi import (
     APIRouter,
@@ -13,10 +14,6 @@ from fastapi import (
     Response,
     status,
 )
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, aliased
 
 from src.audit.service import log
 from src.auth.dependencies import get_db, require
@@ -26,6 +23,7 @@ from src.carts import schemas as s
 from src.carts import service
 from src.carts.models import Cart, CartItem, CartStatus, CartVendorNote, ItemStatus
 from src.carts.service import err, get_cart, get_line, label, money, open_cart
+from src.db import Conflict, Session, UniqueViolation, now
 from src.notifications.service import active_user_ids, notify, user_ids_with_permission
 from src.products.models import Product, Vendor
 from src.products.router import paginate
@@ -57,7 +55,7 @@ def current_cart(
     user: User = Depends(cart_read),
     db: Session = Depends(get_db),
 ):
-    cart = db.scalar(select(Cart).where(Cart.status == CartStatus.open))
+    cart = next((c for c in db.all(Cart) if c.status == CartStatus.open), None)
     if cart is None:
         raise err(404, "no_open_cart", "There is no open cart.")
     view = service.cart_view(db, cart, user)
@@ -78,12 +76,12 @@ def create_cart(
     user: User = Depends(cart_create),
     db: Session = Depends(get_db),
 ):
-    cart = Cart(title=data.title, target_date=data.target_date, created_by=user.id)
-    try:
-        with db.begin_nested():
-            db.add(cart)
-    except IntegrityError:  # unique index one_open_cart
-        raise err(409, "open_cart_exists", "Another cart is already open.") from None
+    taken = err(409, "open_cart_exists", "Another cart is already open.")
+    if any(c.status == CartStatus.open for c in db.all(Cart)):
+        raise taken
+    cart = db.add(
+        Cart(title=data.title, target_date=data.target_date, created_by=user.id)
+    )
     log(db, user.id, "cart.created", "cart", cart.id, request=request)
     notify(
         db,
@@ -94,7 +92,10 @@ def create_cart(
         cart.id,
         data={"cart": label(cart), "by": f"{user.fname} {user.lname}"},
     )
-    db.commit()
+    try:
+        db.commit()
+    except UniqueViolation:  # marker one_open_cart: a concurrent create won
+        raise taken from None
     return service.cart_view(db, cart, user)
 
 
@@ -110,47 +111,43 @@ def list_carts(
     _: User = Depends(history_read),
     db: Session = Depends(get_db),
 ):
-    price = func.coalesce(CartItem.snap_unit_price, Product.price)
-    agg = (
-        select(
-            CartItem.cart_id,
-            func.sum(CartItem.quantity).label("n"),
-            func.sum(CartItem.quantity * price).label("cost"),
+    # ponytail: one Query per cart; fine for years of household carts, keep
+    # per-cart totals on the cart item if this list ever gets slow.
+    products, _ = service.catalog(db)
+    users = {u.id: u for u in db.all(User)}
+    lo = datetime.combine(from_, time.min, UTC) if from_ else None
+    hi = datetime.combine(to + timedelta(days=1), time.min, UTC) if to else None
+    wanted = status_ or CartStatus.ordered  # FR-HIST-1
+    rows = []
+    for c in db.all(Cart):
+        when = c.ordered_at or c.created_at
+        if c.status != wanted or (lo and when < lo) or (hi and when >= hi):
+            continue
+        lines = [i for i in db.all(CartItem, c.id) if i.product_id]
+        if vendor_id is not None and not any(
+            (i.snap_vendor_id or products[i.product_id].vendor_id) == vendor_id
+            for i in lines
+        ):
+            continue
+        if product_id is not None and not any(i.product_id == product_id for i in lines):
+            continue
+        active = [i for i in lines if i.status == ItemStatus.active]
+        n = sum(i.quantity for i in active)
+        cost = sum(
+            (
+                i.quantity
+                * (
+                    i.snap_unit_price
+                    if i.snap_unit_price is not None
+                    else products[i.product_id].price
+                )
+                for i in active
+            ),
+            Decimal(0),
         )
-        .join(Product, Product.id == CartItem.product_id)
-        .where(CartItem.status == ItemStatus.active)
-        .group_by(CartItem.cart_id)
-        .subquery()
-    )
-    by = aliased(User)
-    when = func.coalesce(Cart.ordered_at, Cart.created_at)
-    q = (
-        select(Cart, by, agg.c.n, agg.c.cost)
-        .outerjoin(agg, agg.c.cart_id == Cart.id)
-        .outerjoin(by, by.id == Cart.ordered_by)
-        .order_by(when.desc(), Cart.id.desc())
-    )
-    q = q.where(Cart.status == (status_ or CartStatus.ordered))  # FR-HIST-1
-    if from_:
-        q = q.where(when >= datetime.combine(from_, time.min, UTC))
-    if to:
-        q = q.where(when < datetime.combine(to + timedelta(days=1), time.min, UTC))
-    if vendor_id is not None:
-        vid = func.coalesce(CartItem.snap_vendor_id, Product.vendor_id)
-        q = q.where(
-            Cart.id.in_(
-                select(CartItem.cart_id)
-                .join(Product, Product.id == CartItem.product_id)
-                .where(vid == vendor_id)
-            )
-        )
-    if product_id is not None:
-        q = q.where(
-            Cart.id.in_(
-                select(CartItem.cart_id).where(CartItem.product_id == product_id)
-            )
-        )
-    rows, total = paginate(db, q, limit, offset)
+        rows.append((c, users.get(c.ordered_by), n if active else None, cost))
+    rows.sort(key=lambda r: (r[0].ordered_at or r[0].created_at, r[0].id), reverse=True)
+    rows, total = paginate(rows, limit, offset)
     items = [
         s.CartListItem(
             id=c.id,
@@ -191,12 +188,12 @@ def cancel_cart(
     user: User = Depends(cart_delete),
     db: Session = Depends(get_db),
 ):
-    cart = get_cart(db, cart_id, lock=True)
+    cart = get_cart(db, cart_id)
     if cart.status != CartStatus.open:
         raise err(409, "cart_closed", "Only an open cart can be cancelled.")
     cart.status = CartStatus.cancelled
     cart.cancelled_by = user.id
-    cart.cancelled_at = func.now()
+    cart.cancelled_at = now()
     log(db, user.id, "cart.cancelled", "cart", cart.id, request=request)
     db.commit()
     return service.cart_view(db, cart, user)
@@ -220,16 +217,28 @@ def add_item(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
     if not (product.is_active and db.get(Vendor, product.vendor_id).is_active):
         raise err(422, "product_inactive", "This product is no longer available.")
-    stmt = pg_insert(CartItem).values(
-        cart_id=cart.id, user_id=user.id, product_id=product.id, quantity=data.quantity
-    )
-    stmt = stmt.on_conflict_do_update(  # FR-CART-5: add to the user's existing line
-        index_elements=[CartItem.cart_id, CartItem.user_id, CartItem.product_id],
-        set_={"quantity": CartItem.quantity + stmt.excluded.quantity},
-    ).returning(CartItem.id)
-    item_id = db.execute(stmt).scalar_one()
-    db.commit()
-    return service.item_out(db, cart, item_id, user)
+    # FR-CART-5: add to the user's existing line. A concurrent add of the same
+    # product fails on the line's unique marker (or _v); the retry then merges.
+    for attempt in range(2):
+        line = service.requester_line(db, cart.id, user.id, product.id)
+        if line is None:
+            line = db.add(
+                CartItem(
+                    cart_id=cart.id,
+                    user_id=user.id,
+                    product_id=product.id,
+                    quantity=data.quantity,
+                )
+            )
+        else:
+            line.quantity += data.quantity
+        try:
+            db.commit()
+            break
+        except (Conflict, UniqueViolation):
+            if attempt:
+                raise
+    return service.item_out(db, cart, line.id, user)
 
 
 @router.patch("/carts/{cart_id}/items/{item_id}", response_model=s.Item)
@@ -299,7 +308,6 @@ def create_request(
         cart_id=cart.id, user_id=user.id, status=ItemStatus.pending, **data.model_dump()
     )
     db.add(item)
-    db.flush()
     notify(
         db,
         user_ids_with_permission(db, "request:resolve"),
@@ -357,9 +365,16 @@ def resolve_request(
     user: User = Depends(request_resolve),
     db: Session = Depends(get_db),
 ):
-    cart, item = _pending(db, cart_id, item_id)
-    line_id = service.resolve_request(db, cart, item, data, user, request)
-    db.commit()
+    for attempt in range(2):
+        cart, item = _pending(db, cart_id, item_id)
+        line_id = service.resolve_request(db, cart, item, data, user, request)
+        try:
+            db.commit()
+            break
+        except (Conflict, UniqueViolation):
+            # Usually the requester added the product meanwhile: the retry merges.
+            if attempt:
+                raise
     return service.item_out(db, cart, line_id, user)
 
 
@@ -450,13 +465,10 @@ def list_vendor_notes(
     db: Session = Depends(get_db),
 ):
     get_cart(db, cart_id)
-    rows = db.execute(
-        select(CartVendorNote, User)
-        .join(User, User.id == CartVendorNote.created_by)
-        .where(CartVendorNote.cart_id == cart_id)
-        .order_by(CartVendorNote.created_at, CartVendorNote.id)
-    ).all()
-    return [_note_out(n, u) for n, u in rows]
+    return [
+        _note_out(n, db.get(User, n.created_by))
+        for n in db.all(CartVendorNote, cart_id)  # id order = created order
+    ]
 
 
 @router.post(
@@ -492,17 +504,17 @@ def my_history(
     user: User = Depends(history_read),
     db: Session = Depends(get_db),
 ):
-    q = (
-        select(CartItem, Cart)
-        .join(Cart, Cart.id == CartItem.cart_id)
-        .where(
-            CartItem.user_id == user.id,
-            CartItem.status == ItemStatus.active,
-            Cart.status == CartStatus.ordered,
-        )
-        .order_by(Cart.ordered_at.desc(), CartItem.id)
-    )
-    rows, total = paginate(db, q, limit, offset)
+    # ponytail: one Query per ordered cart (see list_carts).
+    rows = [
+        (ci, c)
+        for c in db.all(Cart)
+        if c.status == CartStatus.ordered
+        for ci in db.all(CartItem, c.id)
+        if ci.user_id == user.id and ci.status == ItemStatus.active
+    ]
+    rows.sort(key=lambda r: r[0].id)
+    rows.sort(key=lambda r: r[1].ordered_at, reverse=True)
+    rows, total = paginate(rows, limit, offset)
     items = [
         s.HistoryRow(
             cart=s.HistoryCart(id=c.id, title=c.title, ordered_at=c.ordered_at),

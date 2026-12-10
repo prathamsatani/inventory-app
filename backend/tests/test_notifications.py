@@ -1,3 +1,4 @@
+from src.db import Session
 from src.notifications.models import Notification
 from src.notifications.service import notify
 
@@ -7,7 +8,7 @@ URL = "/api/v1/notifications"
 def _notify(db, user, n=1):
     for i in range(n):
         notify(db, [user.id], "cart.created", f"msg {i}", "cart", i)
-    db.flush()
+    db.commit()
 
 
 def test_list_returns_only_own_rows_newest_first(client, db, make_user, as_user):
@@ -34,7 +35,7 @@ def test_list_returns_only_own_rows_newest_first(client, db, make_user, as_user)
 def test_list_unread_filter_and_pagination(client, db, make_user, as_user):
     me = as_user(make_user())
     _notify(db, me, 3)
-    first = db.query(Notification).filter_by(user_id=me.id).first()
+    first = db.all(Notification, me.id)[0]
     assert client.post(f"{URL}/{first.id}/read").status_code == 204
     assert client.get(URL, params={"unread": True}).json()["total"] == 2
     page = client.get(URL, params={"limit": 1, "offset": 1}).json()
@@ -44,12 +45,11 @@ def test_list_unread_filter_and_pagination(client, db, make_user, as_user):
 def test_cannot_mark_someone_elses_notification(client, db, make_user, as_user):
     other = make_user()
     _notify(db, other)
-    theirs = db.query(Notification).filter_by(user_id=other.id).one()
+    (theirs,) = db.all(Notification, other.id)
     as_user(make_user())
     assert client.post(f"{URL}/{theirs.id}/read").status_code == 404
     assert client.post(f"{URL}/999999/read").status_code == 404
-    db.refresh(theirs)
-    assert theirs.read_at is None
+    assert Session().get(Notification, theirs.id, other.id).read_at is None
 
 
 def test_unread_count_etag_and_304(client, db, make_user, as_user):

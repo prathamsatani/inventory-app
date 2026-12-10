@@ -1,10 +1,14 @@
 """Vendors, products, CSV import (FR-CAT-*)."""
 
-from sqlalchemy import select
 from test_carts import API, audits, product, vendor
 
-from src.auth.models import Permission, UserPermissionOverride
+from src.db import Session
 from src.products.models import Product
+from tests.helpers import fresh
+
+
+def _named(name):
+    return next((p for p in Session().all(Product) if p.name == name), None)
 
 
 def test_general_user_reads_but_cannot_manage(client, db, make_user, as_user):
@@ -120,10 +124,8 @@ def test_request_resolver_without_catalog_manage_can_create_only(
     client, db, make_user, as_user
 ):
     user = make_user()
-    perm = db.scalar(select(Permission).where(Permission.name == "request:resolve"))
-    db.add(UserPermissionOverride(user_id=user.id, permission_id=perm.id, allow=True))
-    db.flush()
-    db.refresh(user)
+    user.overrides["request:resolve"] = True
+    db.commit()
     as_user(user)
     r = client.post(f"{API}/vendors", json={"name": "Resolver Vendor"})
     assert r.status_code == 201
@@ -156,9 +158,9 @@ def test_csv_import_creates_updates_and_reports_errors(client, db, make_user, as
     assert body["created"] == 1 and body["updated"] == 1
     assert [e["row"] for e in body["errors"]] == [4, 5]
     assert body["errors"][1]["message"].startswith("price")
-    db.refresh(existing)
+    existing = fresh(existing)
     assert str(existing.price) == "1.50" and existing.sku == "KEEP"
-    folder = db.scalar(select(Product).where(Product.name == "Folder"))
+    folder = _named("Folder")
     assert folder is not None and folder.sku == "F1"
     assert audits(db, "catalog.import")
 
@@ -192,8 +194,7 @@ def test_product_cannot_move_to_inactive_vendor(client, db, make_user, as_user):
     as_user(make_user("Admin"))
     r = client.patch(f"{API}/products/{p.id}", json={"vendor_id": off.id})
     assert r.status_code == 422 and r.json()["error"]["code"] == "vendor_inactive"
-    db.refresh(p)
-    assert p.vendor_id != off.id
+    assert fresh(p).vendor_id != off.id
 
 
 def test_product_cannot_be_created_on_inactive_vendor(client, db, make_user, as_user):
@@ -218,7 +219,7 @@ def test_csv_import_reports_inactive_vendor_and_bad_url(client, db, make_user, a
     assert body["created"] == 0
     assert [e["row"] for e in body["errors"]] == [2, 3]
     assert body["errors"][0]["message"] == "vendor: vendor is inactive"
-    assert db.scalar(select(Product).where(Product.name == "Stapler")) is None
+    assert _named("Stapler") is None
 
 
 def test_get_one_product_includes_inactive(client, db, make_user, as_user):
@@ -230,7 +231,7 @@ def test_get_one_product_includes_inactive(client, db, make_user, as_user):
         r.json()["name"] == "Single widget" and r.json()["vendor"]["id"] == p.vendor_id
     )
     p.is_active = False
-    db.flush()
+    db.commit()
     assert client.get(f"{API}/products/{p.id}").json()["is_active"] is False
     assert client.get(f"{API}/products/999999").status_code == 404
 
@@ -238,7 +239,6 @@ def test_get_one_product_includes_inactive(client, db, make_user, as_user):
 def test_get_one_product_needs_catalog_read(client, db, make_user, as_user):
     p = product(db)
     user = as_user(make_user())
-    perm = db.scalar(select(Permission).where(Permission.name == "catalog:read"))
-    user.overrides.append(UserPermissionOverride(permission=perm, allow=False))
-    db.flush()
+    user.overrides["catalog:read"] = False
+    db.commit()
     assert client.get(f"{API}/products/{p.id}").status_code == 403

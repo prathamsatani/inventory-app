@@ -5,17 +5,12 @@ from types import SimpleNamespace
 from src.auth.permissions import effective_permissions
 
 
-def _perm(name):
-    return SimpleNamespace(name=name)
-
-
 def _role(id, perms, parent=None):
-    return SimpleNamespace(id=id, permissions=[_perm(p) for p in perms], parent=parent)
+    return SimpleNamespace(id=id, permissions=list(perms), parent=parent)
 
 
 def _user(role, overrides=()):
-    ovs = [SimpleNamespace(allow=a, permission=_perm(p)) for a, p in overrides]
-    return SimpleNamespace(role=role, overrides=list(ovs))
+    return SimpleNamespace(role=role, overrides={p: a for a, p in overrides})
 
 
 def test_inherits_up_the_hierarchy():

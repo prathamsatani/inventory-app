@@ -1,9 +1,9 @@
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy.orm import Session
 
 from src.audit.models import AuditLog
+from src.db import Session
 
 
 def log(

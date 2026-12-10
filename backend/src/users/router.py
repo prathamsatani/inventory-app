@@ -2,20 +2,12 @@
 (FR-AUTH-4, FR-ADM-1..9, FR-ONB-4..8, FR-NOT-8)."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import delete, func, or_, select
-from sqlalchemy.orm import Session
-
 from src.audit import service as audit
 from src.auth import security
 from src.auth.dependencies import current_user, get_db, require
-from src.auth.models import (
-    AccountStatus,
-    Permission,
-    Role,
-    User,
-    UserPermissionOverride,
-)
+from src.auth.models import AccountStatus, Permission, Role, User
 from src.auth.permissions import has_permission
+from src.db import Conflict, Session, now
 from src.notifications.models import Notification
 from src.notifications.service import notify
 from src.schemas import Page, user_ref
@@ -64,21 +56,17 @@ def _not_self(actor: User, user_id: int) -> None:
 
 
 def _lock_active_users(db: Session) -> list[User]:
-    """Lock (in id order, so no deadlocks) and reload every active user.
+    """Optimistically lock every active user: the commit fails (409 conflict) if any
+    of them changed meanwhile, and two RBAC writes can never both commit.
 
     Call before any change that can remove rbac:manage, then _keep_a_superadmin().
-    ponytail: locks the whole active-user set to serialise RBAC writes; fine for an
-    office-sized user table, narrow to rbac:manage holders if it ever contends.
+    ponytail: one lock per active user in one transaction (limit 100 writes); fine
+    for a household, narrow to rbac:manage holders if it ever grows.
     """
-    return list(
-        db.scalars(
-            select(User)
-            .where(User.is_active)
-            .order_by(User.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    )
+    active = [u for u in db.all(User) if u.is_active]
+    for u in active:
+        db.lock(u)
+    return active
 
 
 def _keep_a_superadmin(active: list[User]) -> None:
@@ -99,10 +87,9 @@ def _update_profile(
     changes = body.model_dump(exclude_unset=True)
     if "email" in changes:
         changes["email"] = changes["email"].lower()
-        taken = db.scalar(
-            select(User.id).where(
-                func.lower(User.email) == changes["email"], User.id != user.id
-            )
+        taken = any(
+            u.email and u.email.lower() == changes["email"] and u.id != user.id
+            for u in db.all(User)
         )
         if taken:
             raise HTTPException(
@@ -110,10 +97,9 @@ def _update_profile(
                 {"code": "email_taken", "message": "That email is already registered."},
             )
     if "phone_number" in changes:
-        taken = db.scalar(
-            select(User.id).where(
-                User.phone_number == changes["phone_number"], User.id != user.id
-            )
+        taken = any(
+            u.phone_number == changes["phone_number"] and u.id != user.id
+            for u in db.all(User)
         )
         if taken:
             raise HTTPException(
@@ -222,8 +208,18 @@ def _not_pending(user: User, decider: User | None) -> HTTPException:
 def _decide(
     db: Session, actor: User, user_id: int, approve: bool, request: Request
 ) -> User:
-    # Locked, so of two Admins tapping at once exactly one decides (FR-ONB-7).
-    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    # Of two Admins tapping at once exactly one commits (FR-ONB-7); the other's
+    # commit fails on _v and the retry reports who decided.
+    try:
+        return _decide_once(db, actor, user_id, approve, request)
+    except Conflict:
+        return _decide_once(db, actor, user_id, approve, request)
+
+
+def _decide_once(
+    db: Session, actor: User, user_id: int, approve: bool, request: Request
+) -> User:
+    user = db.get(User, user_id)
     if user is None:
         raise HTTPException(404, "User not found.")
     if user.status != AccountStatus.pending:
@@ -231,7 +227,7 @@ def _decide(
         raise _not_pending(user, decider)
     user.status = AccountStatus.active if approve else AccountStatus.denied
     user.decided_by = actor.id
-    user.decided_at = func.now()
+    user.decided_at = now()
     kind = "approved" if approve else "denied"
     audit.log(db, actor.id, f"member.{kind}", "user", user.id, request=request)
     notify(
@@ -260,12 +256,14 @@ def list_join_requests(
     """Pending requests by default; status=denied lists numbers to clear (FR-ADM-8)."""
     if status not in (AccountStatus.pending, AccountStatus.denied):
         raise security.invalid("status", "Use pending or denied.")
-    stmt = select(User).where(User.status == status)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    users = db.scalars(
-        stmt.order_by(User.created_at, User.id).limit(limit).offset(offset)
+    users = sorted(
+        (u for u in db.all(User) if u.status == status),
+        key=lambda u: (u.created_at, u.id),
     )
-    return Page(items=[JoinRequest.model_validate(u) for u in users], total=total)
+    return Page(
+        items=[JoinRequest.model_validate(u) for u in users[offset : offset + limit]],
+        total=len(users),
+    )
 
 
 @router.post("/users/{user_id}/approve", response_model=UserDetail)
@@ -297,7 +295,7 @@ def clear_denial(
 ):
     """FR-ONB-8: delete a denied account (it never owned anything) so the number can
     ask to join again."""
-    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    user = db.get(User, user_id)
     if user is None:
         raise HTTPException(404, "User not found.")
     if user.status != AccountStatus.denied:
@@ -317,7 +315,8 @@ def clear_denial(
     audit.log(
         db, actor.id, "member.denial_cleared", "user", user.id, before, None, request
     )
-    db.execute(delete(Notification).where(Notification.user_id == user.id))
+    for n in db.all(Notification, user.id):
+        db.delete(n)
     db.delete(user)
     db.commit()
 
@@ -339,25 +338,25 @@ def list_users(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    stmt = select(User)
-    if q:
-        like = f"%{q}%"
-        stmt = stmt.where(
-            or_(
-                User.email.ilike(like),
-                User.phone_number.ilike(like),
-                (User.fname + " " + User.lname).ilike(like),
-            )
+    needle = q.casefold() if q else None
+
+    def match(u: User) -> bool:
+        if needle and not any(
+            needle in (text or "").casefold()
+            for text in (u.email, u.phone_number, f"{u.fname} {u.lname}")
+        ):
+            return False
+        return (
+            (role_id is None or u.role_id == role_id)
+            and (status is None or u.status == status)
+            and (is_active is None or u.is_active == is_active)
         )
-    if role_id is not None:
-        stmt = stmt.where(User.role_id == role_id)
-    if status is not None:
-        stmt = stmt.where(User.status == status)
-    if is_active is not None:
-        stmt = stmt.where(User.is_active == is_active)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    users = db.scalars(stmt.order_by(User.id).limit(limit).offset(offset))
-    return Page(items=[UserAdmin.model_validate(u) for u in users], total=total)
+
+    users = [u for u in db.all(User) if match(u)]  # id order
+    return Page(
+        items=[UserAdmin.model_validate(u) for u in users[offset : offset + limit]],
+        total=len(users),
+    )
 
 
 @router.get(
@@ -444,7 +443,7 @@ def set_user_role(
     role = db.get(Role, body.role_id)
     if role is None:
         raise security.invalid("role_id", "Unknown role.")
-    if role is not user.role:
+    if role.id != user.role_id:
         before = {"role_id": user.role.id, "role": user.role.name}
         user.role = role
         _keep_a_superadmin(active)
@@ -469,18 +468,13 @@ def _override_change(
     _not_self(actor, user_id)
     active = _lock_active_users(db)
     user = _get_user(db, user_id)
-    perm = db.scalar(select(Permission).where(Permission.name == permission))
-    if perm is None:
+    if not any(p.name == permission for p in db.all(Permission)):
         raise HTTPException(404, "Permission not found.")
-    current = next((o for o in user.overrides if o.permission_id == perm.id), None)
-    before = current.allow if current else None
+    before = user.overrides.get(permission)
     if allow is None:
-        if current:
-            user.overrides.remove(current)
-    elif current:
-        current.allow = allow
+        user.overrides.pop(permission, None)
     else:
-        user.overrides.append(UserPermissionOverride(permission=perm, allow=allow))
+        user.overrides[permission] = allow
     _keep_a_superadmin(active)
     return user, before
 
@@ -535,10 +529,9 @@ def delete_override(
 
 def _apply_role(db: Session, role: Role, changes: dict) -> None:
     if "name" in changes:
-        clash = db.scalar(
-            select(Role.id).where(
-                func.lower(Role.name) == changes["name"].lower(), Role.id != role.id
-            )
+        clash = any(
+            r.name.lower() == changes["name"].lower() and r.id != role.id
+            for r in db.all(Role)
         )
         if clash:
             raise HTTPException(409, "A role with that name already exists.")
@@ -558,26 +551,25 @@ def _apply_role(db: Session, role: Role, changes: dict) -> None:
         role.parent = parent
     if "permissions" in changes:
         names = set(changes["permissions"])
-        perms = list(db.scalars(select(Permission).where(Permission.name.in_(names))))
-        unknown = names - {p.name for p in perms}
+        unknown = names - {p.name for p in db.all(Permission)}
         if unknown:
             raise security.invalid(
                 "permissions", f"Unknown permission(s): {', '.join(sorted(unknown))}"
             )
-        role.permissions = perms
+        role.permissions = sorted(names)
 
 
 def _role_snapshot(role: Role) -> dict:
     return {
         "name": role.name,
         "parent_id": role.parent.id if role.parent else None,
-        "permissions": sorted(p.name for p in role.permissions),
+        "permissions": sorted(role.permissions),
     }
 
 
 @router.get("/roles", response_model=list[RoleOut], dependencies=[Depends(manage_rbac)])
 def list_roles(db: Session = Depends(get_db)):
-    return [role_out(r) for r in db.scalars(select(Role).order_by(Role.id))]
+    return [role_out(r) for r in db.all(Role)]
 
 
 @router.post("/roles", response_model=RoleOut)
@@ -587,10 +579,10 @@ def create_role(
     actor: User = Depends(manage_rbac),
     db: Session = Depends(get_db),
 ):
-    role = Role(permissions=[])
+    role = Role(name=body.name)
+    role._db = db  # so _apply_role can walk role.parent before it is added
     _apply_role(db, role, body.model_dump())
     db.add(role)
-    db.flush()
     audit.log(
         db,
         actor.id,
@@ -633,4 +625,4 @@ def update_role(
     dependencies=[Depends(manage_rbac)],
 )
 def list_permissions(db: Session = Depends(get_db)):
-    return db.scalars(select(Permission).order_by(Permission.name)).all()
+    return sorted(db.all(Permission), key=lambda p: p.name)

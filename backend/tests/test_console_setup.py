@@ -2,12 +2,12 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from main import app
 from src.audit.models import AuditLog
 from src.auth import security
 from src.config import settings
+from tests.helpers import audit_row, audit_rows, role_id
 
 PW = "correct-horse-battery"
 
@@ -63,7 +63,7 @@ def test_confirm_sets_credentials_signs_in_and_audits(api, db, admin):
     assert r.status_code == 200
     assert r.json()["email"] == "admin@example.org"
     assert "httponly" in r.headers["set-cookie"].lower()
-    row = db.scalar(select(AuditLog).where(AuditLog.action == "auth.console_setup"))
+    row = audit_row(action="auth.console_setup")
     assert row.actor_id == admin.id and row.channel == "console"
     assert row.after == {"email": "admin@example.org"}
     login = api.post(

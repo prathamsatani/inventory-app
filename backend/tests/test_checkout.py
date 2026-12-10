@@ -1,20 +1,13 @@
 """Checkout, snapshots, summary/CSV, vendor notes, and checkout-vs-insert concurrency."""
 
-import threading
-import time
-import uuid
 from decimal import Decimal
 
-from sqlalchemy import select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+import pytest
 from test_carts import API, add, audits, new_cart, notes, product, vendor
 
-from src.auth.models import Role, User
 from src.carts import service
-from src.carts.models import Cart, CartItem
-from src.database import engine
-from src.products.models import Product, Vendor
+from src.carts.models import CartItem
+from src.db import GuardViolation, Session
 
 
 def _checkout(client, cart_id):
@@ -98,7 +91,7 @@ def test_snapshot_survives_catalog_edits_and_recheckout_is_idempotent(
     add(client, cart_id, p.id, 2)
     first = _checkout(client, cart_id).json()
     p.price, p.name, v.name = Decimal("99.00"), "Renamed", "Renamed Vendor"
-    db.flush()
+    db.commit()
     again = _checkout(client, cart_id)
     assert again.status_code == 200 and again.json() == first
     assert len(audits(db, "cart.checkout", cart_id)) == 1
@@ -163,7 +156,7 @@ def test_open_cart_summary_uses_live_prices(client, db, make_user, as_user):
     p = product(db, price="2.00")
     add(client, cart_id, p.id, 3)
     p.price = Decimal("3.00")
-    db.flush()
+    db.commit()
     summ = client.get(f"{API}/carts/{cart_id}/summary").json()
     assert summ["status"] == "open" and summ["grand_total"] == "9.00"
 
@@ -186,162 +179,45 @@ def test_vendor_notes_only_on_ordered_carts(client, db, make_user, as_user):
     assert [n["id"] for n in client.get(url).json()] == [r.json()["id"]]
 
 
-# --- concurrency (design 6.5 / 12): real commits on separate connections ------------
+# --- concurrency (design 6.5 / 12): another session writes a line mid-checkout ------
 
 
-def _wait_for_lock_waiter(timeout=10.0):
-    deadline = time.monotonic() + timeout
-    with engine.connect() as conn:
-        while time.monotonic() < deadline:
-            waiting = conn.execute(
-                text(
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                    "current_database() AND wait_event_type = 'Lock'"
-                )
-            ).scalar()
-            if waiting:
-                return
-            conn.rollback()
-            time.sleep(0.02)
-    raise AssertionError("no session ever blocked on the cart lock")
+def _cart_with_line(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    p1, p2 = product(db, price="1.00", name="First"), product(db, price="2.00", name="Second")
+    add(client, cart_id, p1.id, 1)
+    return admin, cart_id, p2
 
 
-def _committed_cart():
-    """Admin, two products and an open cart with one line, all committed."""
-    tag = uuid.uuid4().hex[:8]
-    with Session(engine) as s:
-        admin = User(
-            email=f"conc-{tag}@example.org",
-            fname="Conc",
-            lname="Admin",
-            hashed_password="x",
-            role_id=s.scalar(select(Role.id).where(Role.name == "Admin")),
-        )
-        v = Vendor(name=f"Conc vendor {tag}")
-        s.add_all([admin, v])
-        s.flush()
-        p1 = Product(vendor_id=v.id, name="First", price=Decimal("1.00"))
-        p2 = Product(vendor_id=v.id, name="Second", price=Decimal("2.00"))
-        cart = Cart(created_by=admin.id)
-        s.add_all([p1, p2, cart])
-        s.flush()
-        s.add(CartItem(cart_id=cart.id, user_id=admin.id, product_id=p1.id, quantity=1))
-        s.commit()
-        return admin.id, cart.id, p2.id
+def test_insert_committed_before_checkout_commits_is_in_the_snapshot(
+    client, db, make_user, as_user, monkeypatch
+):
+    admin, cart_id, p2 = _cart_with_line(client, db, make_user, as_user)
+    real_log, calls = service.log, []
+
+    def log_then_insert(*args, **kwargs):  # runs after the lines were read
+        if not calls:
+            calls.append(1)
+            other = Session()
+            other.add(CartItem(cart_id=cart_id, user_id=admin.id, product_id=p2.id, quantity=5))
+            other.commit()
+        return real_log(*args, **kwargs)
+
+    monkeypatch.setattr(service, "log", log_then_insert)
+    r = _checkout(client, cart_id)
+    assert r.status_code == 200
+    lines = {line["product_id"]: line for v in r.json()["vendors"] for line in v["lines"]}
+    assert lines[p2.id]["quantity"] == 5 and lines[p2.id]["unit_price"] == "2.00"
+    assert None not in [i.snap_unit_price for i in Session().all(CartItem, cart_id)]
 
 
-def _run_checkout(cart_id, admin_id, out):
-    with Session(engine) as s:
-        out["summary"] = service.checkout(s, cart_id, s.get(User, admin_id), None)
-
-
-def _purge(admin_id, cart_id):
-    """Remove everything _committed_cart and checkout committed, so other test modules
-    (which may count users, carts, ...) never see it. Ordered carts and the audit log
-    are immutable by trigger; replica mode (test superuser only) skips triggers."""
-    with engine.begin() as conn:
-        conn.execute(text("SET LOCAL session_replication_role = replica"))
-        vendor_ids = (
-            conn.execute(
-                text(
-                    "SELECT DISTINCT p.vendor_id FROM cart_items ci "
-                    "JOIN products p ON p.id = ci.product_id WHERE ci.cart_id = :c"
-                ),
-                {"c": cart_id},
-            )
-            .scalars()
-            .all()
-        )
-        for sql in (
-            "DELETE FROM notifications WHERE user_id = :u",
-            "DELETE FROM audit_log WHERE actor_id = :u",
-            "DELETE FROM cart_items WHERE cart_id = :c",
-            "DELETE FROM carts WHERE id = :c",
-        ):
-            conn.execute(text(sql), {"u": admin_id, "c": cart_id})
-        conn.execute(
-            text("DELETE FROM products WHERE vendor_id = ANY(:v)"), {"v": vendor_ids}
-        )
-        conn.execute(text("DELETE FROM vendors WHERE id = ANY(:v)"), {"v": vendor_ids})
-        conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": admin_id})
-
-
-def test_insert_committed_before_checkout_is_in_the_snapshot(_test_db):
-    admin_id, cart_id, p2 = _committed_cart()
-    try:
-        writer = Session(engine)
-        writer.add(
-            CartItem(cart_id=cart_id, user_id=admin_id, product_id=p2, quantity=5)
-        )
-        writer.flush()  # trigger holds FOR SHARE on the cart until commit
-        out = {}
-        t = threading.Thread(target=_run_checkout, args=(cart_id, admin_id, out))
-        t.start()
-        _wait_for_lock_waiter()  # checkout's FOR UPDATE is queued behind the insert
-        writer.commit()
-        writer.close()
-        t.join(10)
-        lines = {
-            line.product_id: line for v in out["summary"].vendors for line in v.lines
-        }
-        assert lines[p2].quantity == 5 and lines[p2].unit_price == Decimal("2.00")
-        with Session(engine) as s:
-            snaps = s.scalars(
-                select(CartItem.snap_unit_price).where(CartItem.cart_id == cart_id)
-            )
-            assert None not in list(snaps)
-    finally:
-        _purge(admin_id, cart_id)
-
-
-def test_insert_racing_a_checkout_is_rejected_not_lost(_test_db, monkeypatch):
-    admin_id, cart_id, p2 = _committed_cart()
-    reached, release = threading.Event(), threading.Event()
-    real_notify = service.notify
-
-    def paused_notify(
-        *args, **kwargs
-    ):  # runs after the lock + status update, pre-commit
-        reached.set()
-        release.wait(10)
-        return real_notify(*args, **kwargs)
-
-    monkeypatch.setattr(service, "notify", paused_notify)
-    out, errors = {}, []
-
-    def insert():
-        with Session(engine) as s:
-            s.add(
-                CartItem(cart_id=cart_id, user_id=admin_id, product_id=p2, quantity=5)
-            )
-            try:
-                s.commit()
-            except DBAPIError as e:
-                errors.append(e)
-
-    try:
-        checker = threading.Thread(target=_run_checkout, args=(cart_id, admin_id, out))
-        checker.start()
-        assert reached.wait(10)
-        writer = threading.Thread(target=insert)
-        writer.start()
-        _wait_for_lock_waiter()  # the insert's FOR SHARE waits on checkout's lock
-        release.set()
-        checker.join(10)
-        writer.join(10)
-        assert [e.orig.pgcode for e in errors] == ["IA409"]
-        assert p2 not in {
-            line.product_id for v in out["summary"].vendors for line in v.lines
-        }
-        with Session(engine) as s:
-            assert (
-                s.scalar(
-                    select(CartItem).where(
-                        CartItem.cart_id == cart_id, CartItem.product_id == p2
-                    )
-                )
-                is None
-            )
-    finally:
-        release.set()
-        _purge(admin_id, cart_id)
+def test_insert_after_checkout_is_rejected_not_lost(client, db, make_user, as_user):
+    admin, cart_id, p2 = _cart_with_line(client, db, make_user, as_user)
+    assert _checkout(client, cart_id).status_code == 200
+    other = Session()
+    other.add(CartItem(cart_id=cart_id, user_id=admin.id, product_id=p2.id, quantity=5))
+    with pytest.raises(GuardViolation):
+        other.commit()
+    assert p2.id not in {i.product_id for i in Session().all(CartItem, cart_id)}
+    assert add(client, cart_id, p2.id).json()["error"]["code"] == "cart_closed"

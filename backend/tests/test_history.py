@@ -2,10 +2,9 @@
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
 from test_carts import API, add, new_cart, product, vendor
 
-from src.auth.models import Permission, UserPermissionOverride
+
 
 
 def _ordered_cart(client, as_user, admin, items, title=None):
@@ -110,12 +109,8 @@ def test_history_detail_guards_open_and_cancelled_carts(client, db, make_user, a
     general = make_user()
     as_user(general)
     assert client.get(f"{API}/carts/{open_id}").status_code == 200
-    perm = db.scalar(select(Permission).where(Permission.name == "cart:read"))
-    db.add(
-        UserPermissionOverride(user_id=general.id, permission_id=perm.id, allow=False)
-    )
-    db.flush()
-    db.refresh(general)
+    general.overrides["cart:read"] = False
+    db.commit()
     assert client.get(f"{API}/carts/{open_id}").status_code == 403
 
     as_user(boss)

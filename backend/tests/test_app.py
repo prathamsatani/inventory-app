@@ -8,18 +8,18 @@ from src.config import load
 
 def test_production_refuses_to_start_without_secrets():
     with pytest.raises(RuntimeError, match="JWT_SECRET"):
-        load({"APP_ENV": "production", "DATABASE_URL": "postgresql://x"})
+        load({"APP_ENV": "production"})
 
 
 def test_production_refuses_short_jwt_secret():
     with pytest.raises(RuntimeError, match="32"):
-        load({"APP_ENV": "production", "DATABASE_URL": "x", "JWT_SECRET": "short"})
+        load({"APP_ENV": "production", "JWT_SECRET": "short"})
 
 
 def test_development_has_working_defaults():
     s = load({})
     assert not s.is_prod
-    assert s.migration_database_url == s.database_url
+    assert s.jwt_secret
 
 
 def _client():

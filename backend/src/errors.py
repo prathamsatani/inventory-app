@@ -12,8 +12,9 @@ from http import HTTPStatus
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DBAPIError
 from starlette.exceptions import HTTPException
+
+from src.db import Conflict, GuardViolation
 
 log = logging.getLogger("api.error")
 
@@ -44,13 +45,19 @@ async def _validation_error(
     return JSONResponse(_body("validation_error", "Invalid request.", fields), 422)
 
 
-async def _db_error(request: Request, exc: DBAPIError) -> JSONResponse:
-    # The cart immutability triggers raise SQLSTATE IA409 (design 6.10).
-    if getattr(exc.orig, "pgcode", None) == "IA409":
-        return JSONResponse(
-            _body("cart_closed", "This cart is no longer open for changes."), 409
-        )
-    return await _unhandled(request, exc)
+async def _cart_closed(request: Request, exc: GuardViolation) -> JSONResponse:
+    # A write to a cart line whose cart is no longer open (design 6.10).
+    return JSONResponse(
+        _body("cart_closed", "This cart is no longer open for changes."), 409
+    )
+
+
+async def _conflict(request: Request, exc: Conflict) -> JSONResponse:
+    # Someone changed the same item between our read and our write.
+    return JSONResponse(
+        _body("conflict", "Someone else changed this at the same time. Try again."),
+        409,
+    )
 
 
 async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
@@ -61,5 +68,6 @@ async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
 def install(app: FastAPI) -> None:
     app.add_exception_handler(HTTPException, _http_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
-    app.add_exception_handler(DBAPIError, _db_error)
+    app.add_exception_handler(GuardViolation, _cart_closed)
+    app.add_exception_handler(Conflict, _conflict)
     app.add_exception_handler(Exception, _unhandled)

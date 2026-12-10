@@ -5,7 +5,6 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 
 from src import errors
 from src.analytics.router import router as analytics_router
@@ -14,7 +13,7 @@ from src.auth import security
 from src.auth.router import router as auth_router
 from src.carts.router import router as carts_router
 from src.config import settings
-from src.database import engine
+from src import db
 from src.internal.router import router as internal_router
 from src.notifications.router import router as notifications_router
 from src.products.router import router as products_router
@@ -92,6 +91,5 @@ async def request_context(request: Request, call_next):
 
 @app.get("/healthz", include_in_schema=False)
 def healthz():
-    with engine.connect() as conn:
-        conn.execute(text("SELECT 1"))
+    db.ping()
     return {"status": "ok"}

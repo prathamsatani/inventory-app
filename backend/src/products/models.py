@@ -1,59 +1,38 @@
+from dataclasses import field
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import (
-    CheckConstraint,
-    ForeignKey,
-    Index,
-    Numeric,
-    String,
-    Text,
-    func,
-    true,
-)
-from sqlalchemy.orm import Mapped, mapped_column
-
-from src.database import Base
+from src.db import Model, entity, now
 
 
-class Vendor(Base):
-    __tablename__ = "vendors"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(100))
-    contact_email: Mapped[str | None] = mapped_column(String(254))
-    phone: Mapped[str | None] = mapped_column(String(20))
-    website: Mapped[str | None] = mapped_column(String(2048))
-    notes: Mapped[str | None] = mapped_column(Text)
+@entity
+class Vendor(Model):
+    pk = "VENDOR"
+    unique = {"uq_vendors_name_lower": lambda v: v.name.lower()}  # noqa: RUF012
+    id: int | None = None
+    name: str
+    contact_email: str | None = None
+    phone: str | None = None
+    website: str | None = None
+    notes: str | None = None
     # Deactivate, never delete: archived cart items reference vendors.
-    is_active: Mapped[bool] = mapped_column(server_default=true())
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    is_active: bool = True
+    created_at: datetime = field(default_factory=now)
 
 
-Index("uq_vendors_name_lower", func.lower(Vendor.name), unique=True)
-
-
-class Product(Base):
-    __tablename__ = "products"
-    __table_args__ = (CheckConstraint("price >= 0", name="price_non_negative"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    vendor_id: Mapped[int] = mapped_column(ForeignKey("vendors.id"))
-    name: Mapped[str] = mapped_column(String(150))
-    price: Mapped[Decimal]
-    weight: Mapped[Decimal | None] = mapped_column(
-        Numeric(10, 3)
-    )  # optional by decision
-    url: Mapped[str | None] = mapped_column(String(2048))
-    sku: Mapped[str | None] = mapped_column(String(64))
-    is_active: Mapped[bool] = mapped_column(server_default=true())
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
-
-
-Index(
-    "uq_products_vendor_name_lower",
-    Product.vendor_id,
-    func.lower(Product.name),
-    unique=True,
-)
+@entity
+class Product(Model):
+    pk = "PRODUCT"
+    unique = {  # noqa: RUF012
+        "uq_products_vendor_name_lower": lambda p: f"{p.vendor_id}#{p.name.lower()}"
+    }
+    id: int | None = None
+    vendor_id: int
+    name: str
+    price: Decimal  # >= 0, checked by the schemas
+    weight: Decimal | None = None  # optional by decision
+    url: str | None = None
+    sku: str | None = None
+    is_active: bool = True
+    created_at: datetime = field(default_factory=now)
+    updated_at: datetime = field(default_factory=now)

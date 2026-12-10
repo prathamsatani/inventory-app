@@ -1,11 +1,9 @@
 from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
 from src.auth.models import User
 from src.auth.permissions import has_permission
+from src.db import Session
 from src.notifications.models import Notification
 
 # Household-wide types a member may mute on WhatsApp (FR-NOT-8). Everything else
@@ -42,10 +40,9 @@ def notify(
 
 
 def active_user_ids(db: Session) -> list[int]:
-    return list(db.scalars(select(User.id).where(User.is_active)))
+    return [u.id for u in db.all(User) if u.is_active]
 
 
 def user_ids_with_permission(db: Session, permission: str) -> list[int]:
     """Active users whose effective permissions include `permission` (e.g. admins)."""
-    users = db.scalars(select(User).where(User.is_active))
-    return [u.id for u in users if has_permission(u, permission)]
+    return [u.id for u in db.all(User) if u.is_active and has_permission(u, permission)]
