@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -16,6 +17,7 @@ class NotificationOut(BaseModel):
     created_at: datetime
     read_at: datetime | None
     channel_status: ChannelStatus  # WhatsApp delivery state (FR-NOT-10)
+    data: dict[str, Any] | None = None  # the facts behind the message
 
 
 class UnreadCount(BaseModel):

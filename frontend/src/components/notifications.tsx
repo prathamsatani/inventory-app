@@ -14,6 +14,14 @@ export function useUnreadCount() {
   return data?.count ?? 0;
 }
 
+// Only states worth showing; pending/sending/skipped stay quiet.
+const WHATSAPP: Partial<Record<AppNotification["channel_status"], string>> = {
+  sent: "sent",
+  delivered: "delivered",
+  read: "read",
+  failed: "not delivered",
+};
+
 function link(n: AppNotification) {
   // Carts are the only entity we deep-link to; ordered carts live under history.
   return n.entity_type === "cart" && n.entity_id ? `/history/${n.entity_id}` : null;
@@ -64,6 +72,7 @@ export function NotificationList({ limit, onNavigate }: { limit: number; onNavig
                 </p>
                 <p className="text-xs text-muted">
                   {formatDateTime(n.created_at)}
+                  {WHATSAPP[n.channel_status] && ` · WhatsApp: ${WHATSAPP[n.channel_status]}`}
                   {href && (
                     <>
                       {" · "}
