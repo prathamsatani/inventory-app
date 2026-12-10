@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from src import texts
+from src import forms, texts
 from src.agent import tools as T
 from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.prompt import SYSTEM_PROMPT
@@ -67,7 +67,11 @@ class Run:
             currency=self.settings.currency,
             send_document=self._send_document,
             send_console_link=self._send_console_link,
+            send_form=self._send_form if self.settings.wa_forms else None,
         )
+
+    async def _send_form(self, name: str, data: dict) -> None:
+        await forms.send(self.deps.wa, self.phone, name, data)
 
     async def _send_document(self, data: bytes, filename: str, caption: str) -> None:
         await self.deps.wa.send_document(
@@ -195,7 +199,11 @@ class Run:
         if llm is None:
             await wa.send_text(self.phone, texts.LLM_DOWN)
             return
-        declarations = [t.declaration() for t in T.available(self.who)]
+        declarations = [
+            t.declaration()
+            for t in T.available(self.who)
+            if t.name != "open_form" or s.wa_forms
+        ]
         ctx = self.ctx()
         for _ in range(s.llm_max_calls):
             try:
@@ -321,8 +329,43 @@ class Run:
         if not confirm:
             await self._report(texts.CANCELLED)
             return
+        await self._report(await self._execute(act["calls"]))
+
+    async def form(self, raw: str) -> None:
+        """A submitted form (src/forms.py). Tapping its submit button was the
+        confirmation, so the tool's checked call runs at once."""
+        name, answers = forms.parse(raw)
+        tool = T.TOOLS.get(name)
+        if name not in T.FORMS or tool is None or not tool.allowed(self.who):
+            await self.deps.wa.send_text(self.phone, texts.NO_PERMISSION)
+            return
+        if waiting := self.deps.store.action(self.phone):  # as any new message does
+            self.deps.store.decide_action(self.phone, waiting["id"], "cancelled")
+        ctx = self.ctx()
+        try:
+            planned = await tool.fn(ctx, answers)
+        except (T.ToolError, ApiError, TypeError, ValueError, KeyError) as e:
+            problem = (
+                T.explain(e)
+                if isinstance(e, ApiError)
+                else str(e)
+                if isinstance(e, T.ToolError)
+                else "some details didn't work."
+            )
+            await self._report(texts.FORM_PROBLEM.format(problem=problem))
+            try:
+                await forms.send(
+                    self.deps.wa, self.phone, name, await T.form_data(ctx, name)
+                )
+            except (T.ToolError, ApiError):
+                pass
+            return
+        await self._report(await self._execute([asdict(planned)]))
+
+    async def _execute(self, calls: list[dict]) -> str:
+        """Run checked calls in order; the result in plain words."""
         done, failed = [], []
-        for call in act["calls"]:
+        for call in calls:
             try:
                 await self.api(call["method"], call["path"], json=call["body"])
                 done.append(call["done"])
@@ -331,14 +374,12 @@ class Run:
             except BackendUnavailable:
                 failed.append(f"{call['summary']} — {texts.ERRORS['server']}")
         if not failed:
-            msg = texts.DONE.format(lines=".\n".join(done))
-        elif done:
-            msg = texts.PARTLY_DONE.format(
+            return texts.DONE.format(lines=".\n".join(done))
+        if done:
+            return texts.PARTLY_DONE.format(
                 done="; ".join(done), failed="\n".join(failed)
             )
-        else:
-            msg = texts.NOT_DONE.format(failed="\n".join(failed))
-        await self._report(msg)
+        return texts.NOT_DONE.format(failed="\n".join(failed))
 
     async def _report(self, msg: str) -> None:
         """Send the result and record it as a model turn, so the next message knows

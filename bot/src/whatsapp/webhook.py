@@ -90,9 +90,10 @@ def parse(
 
 
 # What the bot does with a message, by type (design 7.2, 7.8).
-TEXT, BUTTON, IMAGE, VOICE, UNSUPPORTED, IGNORE = (
+TEXT, BUTTON, FORM, IMAGE, VOICE, UNSUPPORTED, IGNORE = (
     "text",
     "button",
+    "form",
     "image",
     "voice",
     "unsupported",
@@ -101,13 +102,17 @@ TEXT, BUTTON, IMAGE, VOICE, UNSUPPORTED, IGNORE = (
 
 
 def classify(message: dict[str, Any]) -> tuple[str, str]:
-    """(kind, value): the text, the button payload, or the image caption."""
+    """(kind, value): the text, the button payload, a form's response_json, or the
+    image caption."""
     mtype = message.get("type")
     if mtype == "text":
         body = _dict(message.get("text")).get("body")
         return (TEXT, body) if isinstance(body, str) and body.strip() else (IGNORE, "")
     if mtype == "interactive":
         inter = _dict(message.get("interactive"))
+        if inter.get("type") == "nfm_reply":  # a submitted form (src/forms.py)
+            answers = _dict(inter.get("nfm_reply")).get("response_json")
+            return (FORM, answers) if isinstance(answers, str) else (UNSUPPORTED, "")
         reply = _dict(inter.get("button_reply") or inter.get("list_reply"))
         rid = reply.get("id")
         return (BUTTON, rid) if isinstance(rid, str) else (UNSUPPORTED, "")

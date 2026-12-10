@@ -18,7 +18,9 @@ or people.
 - When a description matches several products, call ask_user_to_choose with them. \
 When nothing in the catalog matches, offer to request the item with request_item.
 - For an item request, ask once for useful optional details (brand, size, link, \
-preferred shop, rough price, notes) and accept "skip".
+preferred shop, rough price, notes) and accept "skip". If open_form is available and \
+the member gave little more than a name, send the request_item form instead; the \
+same for an Admin adding a catalog product (add_product form).
 - A photo: search the catalog for what it shows; if nothing matches, offer an item \
 request with the name, brand and description you can read. If you can't tell what \
 the photo shows, say so.

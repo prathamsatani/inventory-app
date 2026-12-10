@@ -1,0 +1,25 @@
+{
+  "version": "7.1",
+  "screens": [
+    {
+      "id": "REQUEST",
+      "title": "Request an item",
+      "terminal": true,
+      "success": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {"type": "TextBody", "text": "For things that aren't in the catalog. An Admin adds it or lets you know."},
+          {"type": "TextInput", "name": "name", "label": "What do you need?", "input-type": "text", "required": true, "max-chars": 150},
+          {"type": "TextInput", "name": "quantity", "label": "Quantity", "input-type": "number", "required": true, "init-value": "1", "helper-text": "A whole number from 1 to 999"},
+          {"type": "TextInput", "name": "brand", "label": "Brand", "input-type": "text", "required": false, "max-chars": 100},
+          {"type": "TextInput", "name": "url", "label": "Link", "input-type": "text", "required": false, "max-chars": 2048, "helper-text": "A web link to the product, if you have one"},
+          {"type": "TextInput", "name": "preferred_vendor", "label": "Preferred shop", "input-type": "text", "required": false, "max-chars": 100},
+          {"type": "TextInput", "name": "estimated_price", "label": "Rough price", "input-type": "number", "required": false},
+          {"type": "TextArea", "name": "notes", "label": "Notes", "required": false, "max-length": 2000},
+          {"type": "Footer", "label": "Send request", "on-click-action": {"name": "complete", "payload": {"name": "${form.name}", "quantity": "${form.quantity}", "brand": "${form.brand}", "url": "${form.url}", "preferred_vendor": "${form.preferred_vendor}", "estimated_price": "${form.estimated_price}", "notes": "${form.notes}"}}}
+        ]
+      }
+    }
+  ]
+}

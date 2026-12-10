@@ -39,6 +39,12 @@ for end-to-end runs against a real backend.
 
 Templates: `uv run python -m src.whatsapp.templates submit|status` (Meta reviews them).
 
+Forms (WhatsApp Flows: join, request_item, add_product) live in `flows/*.json`.
+`uv run python -m src.forms publish|status` publishes them under those names, then set
+`WA_FORMS=true` (SAM parameter `WaForms`). A published form can't be edited: deprecate
+and rename the old one in WhatsApp Manager, then publish again. A form's answers run
+the tool of the same name with no Confirm step: submitting is the confirmation.
+
 Evals against the real model (uses free quota, not in CI; gate: 90 %, red team 100 %):
 
 ```sh

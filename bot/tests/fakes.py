@@ -27,6 +27,7 @@ class Sent:
     rows: list[Row] | None = None
     document: tuple[str, bytes] | None = None
     template: tuple[str, list[str], list[str]] | None = None
+    flow: tuple[str, dict] | None = None  # (form name, data it shows)
 
     @property
     def payloads(self) -> list[str]:
@@ -69,6 +70,9 @@ class FakeWhatsApp:
         return self._record(
             Sent(phone, f"[template {name}]", template=(name, params, payloads))
         )
+
+    async def send_flow(self, phone, body, cta, name, screen, data):
+        return self._record(Sent(phone, body, flow=(name, data)))
 
     async def download_media(self, media_id):
         if media_id == "broken":
@@ -181,6 +185,9 @@ class FakeBackend:
     lines: list[dict] = field(default_factory=list)
     requests: list[dict] = field(default_factory=list)
     rest: list[tuple[str, str, Any]] = field(default_factory=list)
+    vendors: list[dict] = field(
+        default_factory=lambda: [{"id": 1, "name": "Costco", "is_active": True}]
+    )
     expired_tokens: set[str] = field(default_factory=set)
     fail: dict[str, ApiError] = field(default_factory=dict)  # "POST /path" -> error
 
@@ -385,6 +392,14 @@ class FakeBackend:
             if self.cart is None:
                 raise no_cart
             return self._view(me)
+        if method == "GET" and path == "/vendors":
+            return {"items": self.vendors, "total": len(self.vendors)}
+        if method == "POST" and path == "/products":
+            if body["vendor_id"] not in [v["id"] for v in self.vendors]:
+                raise ApiError(404, {"code": None, "message": "Vendor not found."})
+            pid = len(self.products) + 1
+            self.products[pid] = {"id": pid, **body}
+            return self.products[pid]
         if method == "GET" and path == "/products":
             q = (kw.get("params") or {}).get("q", "").casefold()
             items = [p for p in self.products.values() if q in p["name"].casefold()]

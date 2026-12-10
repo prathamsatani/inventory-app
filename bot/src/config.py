@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     wa_access_token: SecretStr
     wa_verify_token: SecretStr
     wa_graph_version: str = "v23.0"
+    # WhatsApp Flows (src/forms.py): turn on once `python -m src.forms publish` is done.
+    wa_forms: bool = False
     # Overridable so a local fake Meta can stand in (end-to-end checks without Meta).
     wa_graph_base: str = "https://graph.facebook.com"
 
