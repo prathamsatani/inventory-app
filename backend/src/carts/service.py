@@ -83,7 +83,9 @@ def _rows(db: Session, cart_id: int, item_id: int | None = None):
     return sorted(
         rows,
         key=lambda r: (
-            (r[0].snap_product_name or (r[1].name if r[1] else None) or r[0].req_name).lower(),
+            (
+                r[0].snap_product_name or (r[1].name if r[1] else None) or r[0].req_name
+            ).lower(),
             r[0].id,
         ),
     )

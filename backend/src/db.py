@@ -27,13 +27,12 @@ import json
 import os
 import types
 import typing
+from builtins import id as builtins_id
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any, ClassVar
-
-from builtins import id as builtins_id
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
@@ -145,7 +144,9 @@ def _base(tp):
     """int | None -> int"""
     if isinstance(tp, types.UnionType) or typing.get_origin(tp) is typing.Union:
         args = [a for a in typing.get_args(tp) if a is not type(None)]
-        return args[0] if len(args) == 1 else tp
+        if len(args) != 1:
+            return tp
+        tp = args[0]
     return typing.get_origin(tp) or tp
 
 
@@ -256,7 +257,9 @@ class Session:
             self._refresh(obj, self._stored[id(obj)])
         self._reset()
 
-    expire_all = rollback
+    def expire(self) -> None:
+        """Re-read every object on its next get/all (pending changes are kept)."""
+        self._fresh = set()
 
     # reads
 
@@ -329,7 +332,9 @@ class Session:
     def _query(self, cls, args: dict) -> list:
         objs, start = [], None
         while True:
-            out = client().query(**args, **({"ExclusiveStartKey": start} if start else {}))
+            out = client().query(
+                **args, **({"ExclusiveStartKey": start} if start else {})
+            )
             objs += [self._adopt(cls, _unattrs(i)) for i in out["Items"]]
             start = out.get("LastEvaluatedKey")
             if not start:
@@ -406,7 +411,11 @@ class Session:
                         "TableName": _TABLES[obj.table],
                         "Item": _attrs(item),
                         "ConditionExpression": cond,
-                        **({"ExpressionAttributeValues": _attrs(values)} if values else {}),
+                        **(
+                            {"ExpressionAttributeValues": _attrs(values)}
+                            if values
+                            else {}
+                        ),
                     }
                 }
             )
@@ -512,20 +521,30 @@ class Session:
                 if pobj in self._new:
                     continue
                 stored = self._stored[id(pobj)]
-                if any(stored.get(a) != _to_dynamo(v) for a, v in obj.parent_ok.items()):
+                if any(
+                    stored.get(a) != _to_dynamo(v) for a, v in obj.parent_ok.items()
+                ):
                     self.rollback()
                     raise GuardViolation()
                 continue
             bumps[(pcls, pid)] = (pcls, pid, obj.parent_ok)
         for pcls, pid, ok in bumps.values():
             names = {"#v": "_v", **{f"#g{i}": a for i, a in enumerate(ok)}}
-            values = {":one": 1, **{f":g{i}": _to_dynamo(v) for i, v in enumerate(ok.values())}}
-            cond = " AND ".join(f"#g{i} = :g{i}" for i in range(len(ok))) or "attribute_exists(pk)"
+            values = {
+                ":one": 1,
+                **{f":g{i}": _to_dynamo(v) for i, v in enumerate(ok.values())},
+            }
+            cond = (
+                " AND ".join(f"#g{i} = :g{i}" for i in range(len(ok)))
+                or "attribute_exists(pk)"
+            )
             ops.append(
                 {
                     "Update": {
                         "TableName": _TABLES[pcls.table],
-                        "Key": _attrs({"pk": pcls.partition(), "sk": pcls.sort_key(pid)}),
+                        "Key": _attrs(
+                            {"pk": pcls.partition(), "sk": pcls.sort_key(pid)}
+                        ),
                         "UpdateExpression": "ADD #v :one",
                         "ConditionExpression": cond,
                         "ExpressionAttributeNames": names,
@@ -550,7 +569,9 @@ class Session:
                 }
             )
             why.append(("version",))
-        self._bumped = [k for k in bumps] + [obj for obj in self._locks if id(obj) not in touched]
+        self._bumped = [k for k in bumps] + [
+            obj for obj in self._locks if id(obj) not in touched
+        ]
         return ops, why
 
     def _settle(self) -> None:
@@ -594,7 +615,8 @@ def create_tables() -> None:
         TableName=APP_TABLE,
         BillingMode="PAY_PER_REQUEST",
         AttributeDefinitions=[
-            {"AttributeName": n, **s} for n in ("pk", "sk", "outbox_pk", "wa_message_id")
+            {"AttributeName": n, **s}
+            for n in ("pk", "sk", "outbox_pk", "wa_message_id")
         ],
         KeySchema=[
             {"AttributeName": "pk", "KeyType": "HASH"},

@@ -21,7 +21,7 @@ def test_audit_lists_newest_first_with_actor_ref(client, db, make_user, as_user)
     actor = as_user(make_user("Superadmin", fname="Ada", lname="Lovelace"))
     audit.log(db, actor.id, "user.updated", "user", actor.id, {"a": 1}, {"a": 2})
     audit.log(db, None, "auth.login_failed", after={"email": "x@example.org"})
-    db.flush()
+    db.commit()
     # Both rows share the transaction's now(), so the id tiebreak decides the order.
     body = client.get("/api/v1/audit").json()
     assert body["total"] == 2
@@ -36,7 +36,7 @@ def test_audit_filters(client, db, make_user, as_user):
     other = make_user()
     audit.log(db, actor.id, "role.updated", "role", 1)
     audit.log(db, other.id, "auth.login", "user", other.id)
-    db.flush()
+    db.commit()
     get = lambda **p: client.get("/api/v1/audit", params=p).json()
     assert [i["action"] for i in get(actor_id=other.id)["items"]] == ["auth.login"]
     assert get(action="role.updated")["total"] == 1

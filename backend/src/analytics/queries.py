@@ -1,177 +1,213 @@
-"""Analytics SQL (design 6.8, AD-6): plain parameterised SQL, computed on request.
+"""Analytics (design 6.8, AD-6), computed in Python on request.
 
-Every query starts from LINES: active items of ordered carts, with snapshot prices
-and names, optionally limited to ordered_at in [d_from, d_to] (both inclusive dates).
+Every report starts from `_lines`: active items of ordered carts, with snapshot
+prices and names, optionally limited to ordered_at in [d_from, d_to] (both inclusive
+dates, UTC).
+# ponytail: reads every ordered cart's lines per request; fine for a household,
+# keep running totals on the cart items if it ever gets slow.
 """
 
-from datetime import date
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from itertools import permutations
 
-from sqlalchemy import text
-from sqlalchemy.orm import Session
-
-LINES = """
-WITH lines AS (
-  SELECT ci.cart_id, ci.user_id, ci.product_id, ci.quantity,
-         ci.snap_product_name, ci.snap_vendor_id, ci.snap_vendor_name,
-         ci.quantity * ci.snap_unit_price AS spend,
-         c.ordered_at, c.title
-  FROM cart_items ci JOIN carts c ON c.id = ci.cart_id
-  WHERE c.status = 'ordered' AND ci.status = 'active'
-    AND (CAST(:d_from AS date) IS NULL OR c.ordered_at >= CAST(:d_from AS date))
-    AND (CAST(:d_to AS date) IS NULL OR c.ordered_at < CAST(:d_to AS date) + 1)
-)
-"""
-
-# Snapshot names can differ between carts; report the most recent one.
-LATEST = "(array_agg({col} ORDER BY ordered_at DESC))[1]"
-
-TREND_BUCKETS = {
-    "month": (
-        "to_char(date_trunc('month', ordered_at), 'YYYY-MM')",
-        "to_char(date_trunc('month', ordered_at), 'Mon YYYY')",
-    ),
-    "cart": (
-        "cart_id::text",
-        "COALESCE(title, 'Cart #' || cart_id) || ' (' || to_char(ordered_at, 'YYYY-MM-DD') || ')'",
-    ),
-}
-
-BASKET_UNITS = {"cart": "cart_id::text", "user": "cart_id || ':' || user_id"}
+from src.auth.models import User
+from src.carts.models import Cart, CartItem, CartStatus, ItemStatus
+from src.db import Session
 
 
-def _rows(db: Session, sql: str, d_from: date | None, d_to: date | None, **params):
-    result = db.execute(text(LINES + sql), {"d_from": d_from, "d_to": d_to, **params})
-    return [dict(r) for r in result.mappings()]
+@dataclass
+class Line:
+    cart_id: int
+    user_id: int
+    product_id: int
+    quantity: int
+    product_name: str
+    vendor_id: int
+    vendor_name: str
+    spend: Decimal
+    ordered_at: datetime
+    title: str | None
+
+
+def _lines(db: Session, d_from: date | None, d_to: date | None) -> list[Line]:
+    lo = datetime.combine(d_from, time.min, UTC) if d_from else None
+    hi = datetime.combine(d_to + timedelta(days=1), time.min, UTC) if d_to else None
+    out = []
+    for c in db.all(Cart):
+        if c.status != CartStatus.ordered:
+            continue
+        if (lo and c.ordered_at < lo) or (hi and c.ordered_at >= hi):
+            continue
+        for i in db.all(CartItem, c.id):
+            if i.status == ItemStatus.active:
+                out.append(
+                    Line(
+                        i.cart_id,
+                        i.user_id,
+                        i.product_id,
+                        i.quantity,
+                        i.snap_product_name,
+                        i.snap_vendor_id,
+                        i.snap_vendor_name,
+                        i.quantity * i.snap_unit_price,
+                        c.ordered_at,
+                        c.title,
+                    )
+                )
+    return out
+
+
+def _latest(lines: list[Line], key: str, attr: str) -> dict:
+    """Snapshot names can differ between carts; report the most recent one."""
+    out = {}
+    for line in sorted(lines, key=lambda x: x.ordered_at):
+        out[getattr(line, key)] = getattr(line, attr)
+    return out
 
 
 def trends(db, d_from, d_to, bucket: str):
-    key, label = TREND_BUCKETS[bucket]
-    return _rows(
-        db,
-        f"""
-        SELECT {key} AS bucket, min({label}) AS label,
-               sum(spend) AS spend, sum(quantity) AS quantity,
-               count(DISTINCT product_id) AS distinct_products,
-               count(DISTINCT user_id) AS distinct_contributors
-        FROM lines GROUP BY 1 ORDER BY min(ordered_at)
-        """,
-        d_from,
-        d_to,
-    )
+    groups: dict[str, list[Line]] = defaultdict(list)
+    labels = {}
+    for line in sorted(_lines(db, d_from, d_to), key=lambda x: x.ordered_at):
+        if bucket == "month":
+            key = line.ordered_at.strftime("%Y-%m")
+            label = line.ordered_at.strftime("%b %Y")
+        else:
+            key = str(line.cart_id)
+            name = line.title or f"Cart #{line.cart_id}"
+            label = f"{name} ({line.ordered_at.strftime('%Y-%m-%d')})"
+        groups[key].append(line)
+        labels.setdefault(key, label)
+    return [
+        {
+            "bucket": key,
+            "label": labels[key],
+            "spend": sum(x.spend for x in rows),
+            "quantity": sum(x.quantity for x in rows),
+            "distinct_products": len({x.product_id for x in rows}),
+            "distinct_contributors": len({x.user_id for x in rows}),
+        }
+        for key, rows in groups.items()  # first-seen order = min(ordered_at)
+    ]
+
+
+def _totals(lines: list[Line], key: str) -> tuple[Counter, dict]:
+    qty, spend = Counter(), defaultdict(Decimal)
+    for line in lines:
+        qty[getattr(line, key)] += line.quantity
+        spend[getattr(line, key)] += line.spend
+    return qty, spend
 
 
 def top_products(db, d_from, d_to, by: str, limit: int):
-    order = {
-        "quantity": "quantity DESC, spend DESC",
-        "spend": "spend DESC, quantity DESC",
-    }
-    return _rows(
-        db,
-        f"""
-        SELECT product_id, {LATEST.format(col="snap_product_name")} AS product_name,
-               sum(quantity) AS quantity, sum(spend) AS spend
-        FROM lines GROUP BY product_id
-        ORDER BY {order[by]}, product_id LIMIT :limit
-        """,
-        d_from,
-        d_to,
-        limit=limit,
-    )
+    lines = _lines(db, d_from, d_to)
+    qty, spend = _totals(lines, "product_id")
+    names = _latest(lines, "product_id", "product_name")
+    rows = [
+        {
+            "product_id": p,
+            "product_name": names[p],
+            "quantity": qty[p],
+            "spend": spend[p],
+        }
+        for p in qty
+    ]
+    if by == "quantity":
+        rows.sort(key=lambda r: (-r["quantity"], -r["spend"], r["product_id"]))
+    else:
+        rows.sort(key=lambda r: (-r["spend"], -r["quantity"], r["product_id"]))
+    return rows[:limit]
 
 
 def vendors(db, d_from, d_to):
-    return _rows(
-        db,
-        f"""
-        SELECT snap_vendor_id AS vendor_id,
-               {LATEST.format(col="snap_vendor_name")} AS vendor_name,
-               sum(spend) AS spend, sum(quantity) AS quantity
-        FROM lines GROUP BY snap_vendor_id ORDER BY spend DESC, vendor_id
-        """,
-        d_from,
-        d_to,
-    )
-
-
-def _basket_ctes(unit: str) -> str:
-    # Design Appendix B.2, with names taken from snapshots.
-    return f""",
-    baskets AS (SELECT DISTINCT {BASKET_UNITS[unit]} AS basket, product_id FROM lines),
-    n AS (SELECT count(DISTINCT basket)::numeric AS total FROM baskets),
-    item AS (SELECT product_id, count(*) AS cnt FROM baskets GROUP BY product_id),
-    names AS (
-      SELECT product_id, {LATEST.format(col="snap_product_name")} AS name
-      FROM lines GROUP BY product_id
-    ),
-    pair AS (
-      SELECT a.product_id AS a, b.product_id AS b, count(*) AS both_cnt
-      FROM baskets a JOIN baskets b ON a.basket = b.basket AND a.product_id <> b.product_id
-      GROUP BY 1, 2
-    )
-    """
+    lines = _lines(db, d_from, d_to)
+    qty, spend = _totals(lines, "vendor_id")
+    names = _latest(lines, "vendor_id", "vendor_name")
+    rows = [
+        {"vendor_id": v, "vendor_name": names[v], "spend": spend[v], "quantity": qty[v]}
+        for v in qty
+    ]
+    return sorted(rows, key=lambda r: (-r["spend"], r["vendor_id"]))
 
 
 def basket(db, d_from, d_to, unit: str, min_support: float, min_confidence: float):
-    """Returns (number of baskets, directional rules A -> B)."""
-    ctes = _basket_ctes(unit)
-    total = _rows(db, ctes + "SELECT total FROM n", d_from, d_to)[0]["total"]
-    rules = _rows(
-        db,
-        ctes
-        + """
-        SELECT p.a AS a_id, na.name AS a_name, p.b AS b_id, nb.name AS b_name,
-               (p.both_cnt / n.total)::float8 AS support,
-               (p.both_cnt::numeric / ia.cnt)::float8 AS confidence,
-               ((p.both_cnt::numeric / ia.cnt) / (ib.cnt / n.total))::float8 AS lift
-        FROM pair p
-        JOIN item ia ON ia.product_id = p.a
-        JOIN item ib ON ib.product_id = p.b
-        JOIN names na ON na.product_id = p.a
-        JOIN names nb ON nb.product_id = p.b
-        CROSS JOIN n
-        WHERE p.both_cnt / n.total >= :min_support
-          AND p.both_cnt::numeric / ia.cnt >= :min_confidence
-        ORDER BY lift DESC, support DESC, p.a, p.b
-        LIMIT 50
-        """,
-        d_from,
-        d_to,
-        min_support=min_support,
-        min_confidence=min_confidence,
+    """Returns (number of baskets, directional rules A -> B). Design Appendix B.2."""
+    lines = _lines(db, d_from, d_to)
+    baskets: dict[str, set[int]] = defaultdict(set)
+    for line in lines:
+        b = str(line.cart_id) if unit == "cart" else f"{line.cart_id}:{line.user_id}"
+        baskets[b].add(line.product_id)
+    total = len(baskets)
+    item = Counter(p for products in baskets.values() for p in products)
+    pair = Counter(
+        ab for products in baskets.values() for ab in permutations(products, 2)
     )
-    return int(total), rules
+    names = _latest(lines, "product_id", "product_name")
+    rules = []
+    for (a, b), both in pair.items():
+        support, confidence = both / total, both / item[a]
+        if support >= min_support and confidence >= min_confidence:
+            rules.append(
+                {
+                    "a_id": a,
+                    "a_name": names[a],
+                    "b_id": b,
+                    "b_name": names[b],
+                    "support": support,
+                    "confidence": confidence,
+                    "lift": confidence / (item[b] / total),
+                }
+            )
+    rules.sort(key=lambda r: (-r["lift"], -r["support"], r["a_id"], r["b_id"]))
+    return total, rules[:50]
 
 
 def participation(db, d_from, d_to):
-    return _rows(
-        db,
-        """
-        SELECT u.id AS user_id, u.fname || ' ' || u.lname AS user_name,
-               count(DISTINCT l.cart_id) AS carts, sum(l.quantity) AS items
-        FROM lines l JOIN users u ON u.id = l.user_id
-        GROUP BY u.id ORDER BY carts DESC, items DESC, u.id
-        """,
-        d_from,
-        d_to,
-    )
+    lines = _lines(db, d_from, d_to)
+    users = {u.id: u for u in db.all(User)}
+    carts, items = defaultdict(set), Counter()
+    for line in lines:
+        carts[line.user_id].add(line.cart_id)
+        items[line.user_id] += line.quantity
+    rows = [
+        {
+            "user_id": uid,
+            "user_name": f"{users[uid].fname} {users[uid].lname}",
+            "carts": len(carts[uid]),
+            "items": items[uid],
+        }
+        for uid in carts
+        if uid in users
+    ]
+    return sorted(rows, key=lambda r: (-r["carts"], -r["items"], r["user_id"]))
 
 
 def suggestions(db, d_from, d_to):
     """Products in at least half of the last 6 ordered carts (FR-ANL-7)."""
-    return _rows(
-        db,
-        f""",
-        recent AS (
-          SELECT cart_id FROM lines GROUP BY cart_id ORDER BY max(ordered_at) DESC LIMIT 6
+    lines = _lines(db, d_from, d_to)
+    last = {}
+    for line in lines:
+        last[line.cart_id] = max(
+            last.get(line.cart_id, line.ordered_at), line.ordered_at
         )
-        SELECT product_id, {LATEST.format(col="snap_product_name")} AS product_name,
-               {LATEST.format(col="snap_vendor_name")} AS vendor_name,
-               count(DISTINCT cart_id) AS carts_ordered_in
-        FROM lines WHERE cart_id IN (SELECT cart_id FROM recent)
-        GROUP BY product_id
-        HAVING count(DISTINCT cart_id) * 2 >= (SELECT count(*) FROM recent)
-        ORDER BY carts_ordered_in DESC, product_name
-        """,
-        d_from,
-        d_to,
-    )
+    recent = set(sorted(last, key=last.get, reverse=True)[:6])
+    mine = [x for x in lines if x.cart_id in recent]
+    carts = defaultdict(set)
+    for line in mine:
+        carts[line.product_id].add(line.cart_id)
+    pnames = _latest(mine, "product_id", "product_name")
+    vnames = _latest(mine, "product_id", "vendor_name")
+    rows = [
+        {
+            "product_id": p,
+            "product_name": pnames[p],
+            "vendor_name": vnames[p],
+            "carts_ordered_in": len(c),
+        }
+        for p, c in carts.items()
+        if len(c) * 2 >= len(recent)
+    ]
+    return sorted(rows, key=lambda r: (-r["carts_ordered_in"], r["product_name"]))

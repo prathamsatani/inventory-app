@@ -129,7 +129,9 @@ def list_carts(
             for i in lines
         ):
             continue
-        if product_id is not None and not any(i.product_id == product_id for i in lines):
+        if product_id is not None and not any(
+            i.product_id == product_id for i in lines
+        ):
             continue
         active = [i for i in lines if i.status == ItemStatus.active]
         n = sum(i.quantity for i in active)

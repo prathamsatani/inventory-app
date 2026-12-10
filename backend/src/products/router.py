@@ -74,7 +74,9 @@ def commit_or_409(db: Session, message: str) -> None:
 
 
 def _vendor_taken(db: Session, name: str, vendor_id: int | None = None) -> bool:
-    return any(v.name.lower() == name.lower() and v.id != vendor_id for v in db.all(Vendor))
+    return any(
+        v.name.lower() == name.lower() and v.id != vendor_id for v in db.all(Vendor)
+    )
 
 
 def _product_taken(db: Session, p: Product) -> bool:

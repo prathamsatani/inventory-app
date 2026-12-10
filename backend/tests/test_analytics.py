@@ -1,7 +1,11 @@
+from datetime import UTC, datetime
+from decimal import Decimal
 from itertools import count
 
 import pytest
-from sqlalchemy import text
+
+from src.carts.models import Cart, CartItem, CartStatus
+from src.products.models import Product, Vendor
 
 URL = "/api/v1/analytics"
 _names = count(1)
@@ -17,17 +21,16 @@ def product(db):
     """product(name, price) -> dict; each call gets its own vendor."""
 
     def make(name, price="1.00"):
-        vendor = f"Vendor {next(_names)}"
-        vid = db.execute(
-            text("INSERT INTO vendors (name) VALUES (:n) RETURNING id"), {"n": vendor}
-        ).scalar()
-        pid = db.execute(
-            text(
-                "INSERT INTO products (vendor_id, name, price) VALUES (:v, :n, :p) RETURNING id"
-            ),
-            {"v": vid, "n": name, "p": price},
-        ).scalar()
-        return {"id": pid, "name": name, "vid": vid, "vendor": vendor, "price": price}
+        vendor = db.add(Vendor(name=f"Vendor {next(_names)}"))
+        p = db.add(Product(vendor_id=vendor.id, name=name, price=Decimal(price)))
+        db.commit()
+        return {
+            "id": p.id,
+            "name": name,
+            "vid": vendor.id,
+            "vendor": vendor.name,
+            "price": price,
+        }
 
     return make
 
@@ -36,44 +39,33 @@ def product(db):
 def cart(db, make_user):
     """cart([(user, product, qty)], ordered_at, status) -> cart id.
 
-    Items are inserted (with checkout snapshots) while open, then the cart is closed;
-    the DB triggers forbid item writes afterwards.
+    Items are added (with checkout snapshots) while open, then the cart is closed;
+    the cart guard forbids item writes afterwards.
     """
     creator = make_user("Admin")
 
     def make(lines, ordered_at="2026-10-15 12:00", status="ordered"):
-        cid = db.execute(
-            text("INSERT INTO carts (created_by) VALUES (:u) RETURNING id"),
-            {"u": creator.id},
-        ).scalar()
+        c = db.add(Cart(created_by=creator.id))
         for user, p, qty in lines:
-            db.execute(
-                text(
-                    "INSERT INTO cart_items (cart_id, user_id, product_id, quantity,"
-                    " snap_product_name, snap_vendor_id, snap_vendor_name, snap_unit_price)"
-                    " VALUES (:c, :u, :p, :q, :n, :v, :vn, :pr)"
-                ),
-                {
-                    "c": cid,
-                    "u": user.id,
-                    "p": p["id"],
-                    "q": qty,
-                    "n": p["name"],
-                    "v": p["vid"],
-                    "vn": p["vendor"],
-                    "pr": p["price"],
-                },
+            db.add(
+                CartItem(
+                    cart_id=c.id,
+                    user_id=user.id,
+                    product_id=p["id"],
+                    quantity=qty,
+                    snap_product_name=p["name"],
+                    snap_vendor_id=p["vid"],
+                    snap_vendor_name=p["vendor"],
+                    snap_unit_price=Decimal(p["price"]),
+                )
             )
+        db.commit()
         if status != "open":
-            db.execute(
-                text("UPDATE carts SET status = :s, ordered_at = :t WHERE id = :c"),
-                {
-                    "s": status,
-                    "t": ordered_at if status == "ordered" else None,
-                    "c": cid,
-                },
-            )
-        return cid
+            c.status = CartStatus(status)
+            if status == "ordered":
+                c.ordered_at = datetime.fromisoformat(ordered_at).replace(tzinfo=UTC)
+            db.commit()
+        return c.id
 
     return make
 
@@ -312,7 +304,3 @@ def test_participation_csv_neutralises_formulas(
     cart([(evil, product("A"), 1)])
     r = client.get(f"{URL}/participation", params={"format": "csv"})
     assert "'=HYPERLINK" in r.text and "\n=HYPERLINK" not in r.text
-
-
-def test_db_sessions_are_pinned_to_utc(db):
-    assert db.execute(text("SHOW timezone")).scalar() == "UTC"

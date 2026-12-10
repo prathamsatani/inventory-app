@@ -1,26 +1,23 @@
 """Bot-only API (v0.2 design 6.4): service key, identify, join, bot tokens, outbox."""
 
 import dataclasses
-import threading
 import time
 from datetime import timedelta
 
 import jwt
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text, update
-from sqlalchemy.orm import Session
 
 from main import app
-from src.audit.models import AuditLog
 from src.auth import security
 from src.auth.dependencies import current_user
 from src.auth.models import AccountStatus, User
 from src.config import settings
-from src.database import engine
+from src.db import Session, now
 from src.internal import router as internal
 from src.notifications.models import ChannelStatus, Notification
 from src.notifications.service import notify
+from tests.helpers import audit_row, fresh
 
 KEY = "k" * 40
 PHONE = "+15550001111"
@@ -155,7 +152,7 @@ def test_actions_with_a_bot_token_are_audited_as_bot(client, db, make_user):
         headers=_bearer(security.channel_token(admin)),
     )
     assert r.status_code == 200
-    row = db.scalar(select(AuditLog).where(AuditLog.action == "user.updated"))
+    row = audit_row(action="user.updated")
     assert row.channel == "bot" and row.actor_id == admin.id
 
 
@@ -174,11 +171,14 @@ def test_join_creates_pending_user_audits_and_notifies_approvers(bot, db, make_u
     assert user.status == AccountStatus.pending and user.phone_number == PHONE
     assert user.email is None and user.hashed_password is None
     assert user.role.name == "General User"
-    row = db.scalar(select(AuditLog).where(AuditLog.action == "member.join_requested"))
+    row = audit_row(action="member.join_requested")
     assert row.actor_id is None and row.entity_id == user.id and row.channel == "bot"
-    notes = db.scalars(
-        select(Notification).where(Notification.type == "member.join_requested")
-    ).all()
+    notes = [
+        n
+        for u in Session().all(User)
+        for n in Session().all(Notification, u.id)
+        if n.type == "member.join_requested"
+    ]
     recipients = {n.user_id for n in notes}
     assert admin.id in recipients and plain.id not in recipients
     note = next(n for n in notes if n.user_id == admin.id)
@@ -213,12 +213,17 @@ def test_pending_user_cannot_use_the_api(client, make_user):
 
 def _notify(db, user, type="request.resolved", **kw):
     notify(db, [user.id], type, "msg", "cart", 1, data={"k": "v"}, **kw)
-    db.flush()
-    return db.scalar(
-        select(Notification)
-        .where(Notification.user_id == user.id)
-        .order_by(Notification.id.desc())
-    )
+    db.commit()
+    return db.all(Notification, user.id)[-1]
+
+
+def _set(n, **fields):
+    """Change a stored notification behind the API's back."""
+    s = Session()
+    row = s.get(Notification, n.id, n.user_id)
+    for k, v in fields.items():
+        setattr(row, k, v)
+    s.commit()
 
 
 def _claim(bot, limit=20):
@@ -240,7 +245,7 @@ def test_claim_leases_rows_and_returns_recipient(bot, db, make_user):
     }
     assert items[0]["data"] == {"k": "v"}
     assert items[0]["entity"] == {"type": "cart", "id": 1}
-    db.refresh(n)
+    n = fresh(n)
     assert n.channel_status == ChannelStatus.sending and n.channel_attempts == 1
     assert _claim(bot) == []  # leased: not handed out twice
 
@@ -257,30 +262,23 @@ def test_expired_lease_is_claimed_again(bot, db, make_user):
     user = make_user(email=None, phone_number=PHONE)
     n = _notify(db, user)
     _claim(bot)
-    db.execute(
-        update(Notification)
-        .where(Notification.id == n.id)
-        .values(channel_lease_until=func.now() - timedelta(seconds=1))
-    )
+    _set(n, channel_lease_until=now() - timedelta(seconds=1))
     assert [i["id"] for i in _claim(bot)] == [n.id]
-    db.refresh(n)
+    n = fresh(n)
     assert n.channel_attempts == 2
 
 
 def test_lease_expiry_after_last_attempt_marks_failed(bot, db, make_user):
     user = make_user(email=None, phone_number=PHONE)
     n = _notify(db, user)
-    db.execute(
-        update(Notification)
-        .where(Notification.id == n.id)
-        .values(
-            channel_status=ChannelStatus.sending,
-            channel_attempts=3,
-            channel_lease_until=func.now() - timedelta(seconds=1),
-        )
+    _set(
+        n,
+        channel_status=ChannelStatus.sending,
+        channel_attempts=3,
+        channel_lease_until=now() - timedelta(seconds=1),
     )
     assert _claim(bot) == []
-    db.refresh(n)
+    n = fresh(n)
     assert n.channel_status == ChannelStatus.failed
 
 
@@ -289,20 +287,16 @@ def test_muted_broadcasts_are_skipped_but_personal_ones_sent(bot, db, make_user)
     broadcast = _notify(db, user, type="cart.created")
     personal = _notify(db, user, type="item.changed_by_admin")
     assert [i["id"] for i in _claim(bot)] == [personal.id]
-    db.refresh(broadcast)
+    broadcast = fresh(broadcast)
     assert broadcast.channel_status == ChannelStatus.skipped
 
 
 def test_rows_older_than_24h_are_skipped(bot, db, make_user):
     user = make_user(email=None, phone_number=PHONE)
     n = _notify(db, user)
-    db.execute(
-        update(Notification)
-        .where(Notification.id == n.id)
-        .values(created_at=func.now() - timedelta(hours=25))
-    )
+    _set(n, created_at=now() - timedelta(hours=25))
     assert _claim(bot) == []
-    db.refresh(n)
+    n = fresh(n)
     assert n.channel_status == ChannelStatus.skipped
 
 
@@ -312,7 +306,7 @@ def test_recipients_without_phone_or_inactive_are_skipped(bot, db, make_user):
     a, b = _notify(db, console_only), _notify(db, gone)
     assert _claim(bot) == []
     for n in (a, b):
-        db.refresh(n)
+        n = fresh(n)
         assert n.channel_status == ChannelStatus.skipped
 
 
@@ -330,7 +324,7 @@ def test_result_sent_records_message_id(bot, db, make_user):
         json={"status": "sent", "wa_message_id": "wamid.1"},
     )
     assert r.status_code == 204
-    db.refresh(n)
+    n = fresh(n)
     assert n.channel_status == ChannelStatus.sent and n.wa_message_id == "wamid.1"
     assert n.channel_lease_until is None
 
@@ -343,7 +337,7 @@ def test_failed_sends_retry_up_to_three_attempts(bot, db, make_user):
             f"/api/v1/internal/outbox/{n.id}/result",
             json={"status": "failed", "error": "131026"},
         )
-        db.refresh(n)
+        n = fresh(n)
         expected = ChannelStatus.failed if attempt == 3 else ChannelStatus.pending
         assert n.channel_status == expected
     assert _claim(bot) == []
@@ -355,7 +349,7 @@ def test_result_for_unleased_row_is_409(bot, db, make_user):
     assert r.status_code == 409 and r.json()["error"]["code"] == "not_sending"
     assert (
         bot.post("/api/v1/internal/outbox/999999/result", json={"status": "sent"})
-    ).status_code == 404
+    ).status_code == 409  # not in the outbox: the same answer as "not leased"
 
 
 def test_receipts_advance_but_never_regress(bot, db, make_user):
@@ -372,8 +366,7 @@ def test_receipts_advance_but_never_regress(bot, db, make_user):
             json={"wa_message_id": "wamid.2", "status": status},
         )
         assert r.status_code == 204
-        db.refresh(n)
-        return n.channel_status
+        return fresh(n).channel_status
 
     assert receipt("read") == ChannelStatus.read
     assert receipt("delivered") == ChannelStatus.read  # late, out of order
@@ -390,68 +383,29 @@ def test_new_notifications_start_pending_and_carry_data(client, db, make_user):
     assert n.channel_status == ChannelStatus.pending and n.data == {"k": "v"}
 
 
-# --- concurrency: two dispatchers never get the same row (real commits)
+# --- concurrency: two dispatchers never get the same row
 
 
-def _committed_outbox(count):
-    with Session(engine) as s:
-        user = User(
-            phone_number="+15559990000",
-            fname="Out",
-            lname="Box",
-            role_id=s.scalar(text("SELECT id FROM roles WHERE name = 'General User'")),
-        )
-        s.add(user)
-        s.flush()
-        notify(s, [user.id], "request.resolved", "m")
-        for _ in range(count - 1):
-            s.add(Notification(user_id=user.id, type="request.resolved", message="m"))
-        s.commit()
-        return user.id
+def test_concurrent_claims_never_return_the_same_row(bot, db, make_user, monkeypatch):
+    user = make_user(email=None, phone_number="+15559990000")
+    for _ in range(10):
+        db.add(Notification(user_id=user.id, type="request.resolved", message="m"))
+    db.commit()
+    results = {}
+    real_skip = internal._should_skip
 
+    def skip_after_b_claims(*args):
+        # A has re-read its first row; B claims six rows before A commits.
+        if "b" not in results:
+            results["b"] = []  # B's own calls don't recurse
+            results["b"] = [
+                i.id for i in internal.claim(internal.s.ClaimIn(limit=6), Session())
+            ]
+        return real_skip(*args)
 
-def _purge_user(user_id):
-    with engine.begin() as conn:
-        conn.execute(
-            text("DELETE FROM notifications WHERE user_id = :u"), {"u": user_id}
-        )
-        conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": user_id})
-
-
-def test_concurrent_claims_never_return_the_same_row(_test_db, monkeypatch):
-    monkeypatch.setattr(
-        internal, "settings", dataclasses.replace(settings, bot_service_key=KEY)
-    )
-    user_id = _committed_outbox(10)
-    try:
-        first_locked, release = threading.Event(), threading.Event()
-        results = {}
-        real_scalar = Session.scalar
-
-        def run(name, pause):
-            with Session(engine) as s:
-                if pause:
-                    # Hold the row locks after the SELECT ... SKIP LOCKED.
-                    def scalar(self, *a, **kw):
-                        first_locked.set()
-                        release.wait(10)
-                        return real_scalar(self, *a, **kw)
-
-                    s.scalar = scalar.__get__(s)
-                results[name] = [
-                    i.id for i in internal.claim(internal.s.ClaimIn(limit=6), s)
-                ]
-
-        a = threading.Thread(target=run, args=("a", True))
-        a.start()
-        assert first_locked.wait(10)
-        b = threading.Thread(target=run, args=("b", False))
-        b.start()
-        b.join(10)  # SKIP LOCKED: b doesn't wait for a's locks
-        release.set()
-        a.join(10)
-        assert len(results["a"]) == 6 and len(results["b"]) == 4
-        assert not set(results["a"]) & set(results["b"])
-    finally:
-        release.set()
-        _purge_user(user_id)
+    monkeypatch.setattr(internal, "_should_skip", skip_after_b_claims)
+    results["a"] = [
+        i.id for i in internal.claim(internal.s.ClaimIn(limit=6), Session())
+    ]
+    assert len(results["b"]) == 6 and len(results["a"]) == 4
+    assert not set(results["a"]) & set(results["b"])

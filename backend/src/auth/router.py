@@ -13,6 +13,7 @@ from fastapi import (
     Request,
     Response,
 )
+
 from src.audit import service as audit
 from src.auth import security
 from src.auth.dependencies import current_user, get_db

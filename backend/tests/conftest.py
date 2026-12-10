@@ -47,7 +47,11 @@ def db(tables):
 
 @pytest.fixture
 def client(db):
-    app.dependency_overrides[get_db] = lambda: db
+    def per_request():
+        db.expire()  # each request reads what is stored, like a new session
+        return db
+
+    app.dependency_overrides[get_db] = per_request
     yield TestClient(app, client=("127.0.0.1", 50000))
     app.dependency_overrides.clear()
 
@@ -58,7 +62,9 @@ def make_user(db):
         n = next(_emails)
         if "is_active" in fields:
             active = fields.pop("is_active")
-            fields["status"] = AccountStatus.active if active else AccountStatus.deactivated
+            fields["status"] = (
+                AccountStatus.active if active else AccountStatus.deactivated
+            )
         user = User(
             email=fields.pop("email", f"user{n}@example.org"),
             fname=fields.pop("fname", "Test"),

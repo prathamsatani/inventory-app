@@ -3,12 +3,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
 from src.audit.models import AuditLog
 from src.auth.dependencies import get_db, require
 from src.auth.models import User
+from src.db import Session, now
 from src.schemas import Page, UserRef, user_ref
 
 router = APIRouter(tags=["audit"])
@@ -45,40 +44,47 @@ def list_audit(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    filters = []
-    if actor_id is not None:
-        filters.append(AuditLog.actor_id == actor_id)
-    if action:
-        filters.append(AuditLog.action == action)
-    if entity_type:
-        filters.append(AuditLog.entity_type == entity_type)
-    if from_:
-        filters.append(AuditLog.created_at >= _utc_midnight(from_))
-    if to:
-        filters.append(AuditLog.created_at < _utc_midnight(to + timedelta(days=1)))
-    total = db.scalar(select(func.count()).select_from(AuditLog).where(*filters))
-    rows = db.execute(
-        select(AuditLog, User)
-        .outerjoin(User, User.id == AuditLog.actor_id)
-        .where(*filters)
-        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-        .limit(limit)
-        .offset(offset)
-    )
+    users = {u.id: u for u in db.all(User)}
+    lo = _utc_midnight(from_) if from_ else None
+    hi = _utc_midnight(to + timedelta(days=1)) if to else None
+    rows = [
+        a
+        for month in _months(
+            lo or min(u.created_at for u in users.values()), hi or now()
+        )
+        for a in db.all(AuditLog, month, newest_first=True)
+        if (actor_id is None or a.actor_id == actor_id)
+        and (not action or a.action == action)
+        and (not entity_type or a.entity_type == entity_type)
+        and (not lo or a.created_at >= lo)
+        and (not hi or a.created_at < hi)
+    ]
+    rows.sort(key=lambda a: (a.created_at, a.id), reverse=True)
     return Page(
         items=[
             AuditEntry(
                 id=a.id,
-                actor=user_ref(u) if u else None,
+                actor=user_ref(users[a.actor_id]) if a.actor_id in users else None,
                 action=a.action,
                 entity_type=a.entity_type,
                 entity_id=a.entity_id,
                 before=a.before,
                 after=a.after,
-                ip=str(a.ip) if a.ip else None,
+                ip=a.ip,
                 created_at=a.created_at,
             )
-            for a, u in rows
+            for a in rows[offset : offset + limit]
         ],
-        total=total,
+        total=len(rows),
     )
+
+
+def _months(start: datetime, end: datetime) -> list[str]:
+    """Audit partitions ("YYYY-MM") from start to end inclusive. With no `from`,
+    the first user's creation is the start of the log.
+    ponytail: one Query per month; fine for years of household activity."""
+    y, m, out = start.year, start.month, []
+    while (y, m) <= (end.year, end.month):
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
