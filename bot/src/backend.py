@@ -61,6 +61,10 @@ class Backend(Protocol):
 
     async def join_requests(self, token: str, limit: int = 10) -> list[dict]: ...
 
+    async def call(
+        self, method: str, path: str, *, token: str | None = None, **kw
+    ) -> Any: ...
+
 
 class HttpBackend:
     def __init__(self, settings: Settings, http: httpx.AsyncClient | None = None):
@@ -99,7 +103,15 @@ class HttpBackend:
             raise ApiError(r.status_code, error if isinstance(error, dict) else {})
         if r.status_code == 204 or not r.content:
             return None
+        if not r.headers.get("content-type", "").startswith("application/json"):
+            return r.content  # e.g. summary.csv
         return r.json()
+
+    async def call(
+        self, method: str, path: str, *, token: str | None = None, **kw
+    ) -> Any:
+        """Any REST call with a member's bot token (the agent's tools)."""
+        return await self._call(method, path, token=token, **kw)
 
     async def identify(self, phone: str) -> Identity:
         d = await self._call("POST", "/internal/identify", json={"phone": phone})

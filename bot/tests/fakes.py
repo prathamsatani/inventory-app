@@ -5,12 +5,15 @@ backend (accounts by phone, join, approve/deny with first-decision-wins, the
 notification outbox) to run whole flows.
 """
 
+import copy
 import itertools
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.agent.llm import Call, Reply
 from src.backend import ApiError, BackendUnavailable, Identity
-from src.whatsapp.client import Button, WhatsAppError
+from src.whatsapp.client import Button, Row, WhatsAppError
 
 _ids = itertools.count(1)
 
@@ -21,6 +24,9 @@ class Sent:
     body: str
     buttons: list[Button] | None = None
     id: str = ""
+    rows: list[Row] | None = None
+    document: tuple[str, bytes] | None = None
+    template: tuple[str, list[str], list[str]] | None = None
 
     @property
     def payloads(self) -> list[str]:
@@ -32,6 +38,7 @@ class FakeWhatsApp:
         self.sent: list[Sent] = []
         self.read: list[str] = []
         self.fail_next: WhatsAppError | None = None
+        self.approved: set[str] = set()  # template names Meta would accept
 
     def _record(self, s: Sent) -> str:
         if self.fail_next:
@@ -50,6 +57,24 @@ class FakeWhatsApp:
     async def mark_read(self, wa_message_id: str) -> None:
         self.read.append(wa_message_id)
 
+    async def send_list(self, phone, body, button, rows):
+        return self._record(Sent(phone, body, rows=list(rows)))
+
+    async def send_document(self, phone, data, filename, mime, caption=""):
+        return self._record(Sent(phone, caption, document=(filename, data)))
+
+    async def send_template(self, phone, name, params, payloads):
+        if name not in self.approved:
+            raise WhatsAppError(404, "template not approved")
+        return self._record(
+            Sent(phone, f"[template {name}]", template=(name, params, payloads))
+        )
+
+    async def download_media(self, media_id):
+        if media_id == "broken":
+            raise WhatsAppError(404, "gone")
+        return b"\x89PNG fake", "image/png"
+
     def to(self, phone: str) -> list[Sent]:
         return [s for s in self.sent if s.phone == phone]
 
@@ -57,8 +82,78 @@ class FakeWhatsApp:
         self.sent.clear()
 
 
-ADMIN_PERMS = frozenset({"cart:read", "catalog:read", "user:approve", "cart:create"})
-MEMBER_PERMS = frozenset({"cart:read", "catalog:read", "cart:edit_own"})
+MEMBER_PERMS = frozenset(
+    {
+        "user:edit_own",
+        "catalog:read",
+        "cart:read",
+        "cart:edit_own",
+        "request:create",
+        "history:read",
+    }
+)
+ADMIN_PERMS = MEMBER_PERMS | {
+    "catalog:manage",
+    "cart:manage_any",
+    "request:resolve",
+    "cart:create",
+    "cart:checkout",
+    "order:export",
+    "analytics:view",
+    "user:approve",
+}
+
+FAKE_REPLY = "Hi! (fake model reply)"
+
+
+def text(t: str) -> Reply:
+    return Reply({"role": "model", "parts": [{"text": t}]}, text=t)
+
+
+def calls(*pairs: tuple[str, dict]) -> Reply:
+    cs = [Call(f"c{i}", n, a) for i, (n, a) in enumerate(pairs)]
+    return Reply(
+        {
+            "role": "model",
+            "parts": [
+                {"function_call": {"id": c.id, "name": c.name, "args": c.args}}
+                for c in cs
+            ],
+        },
+        calls=cs,
+    )
+
+
+class FakeLLM:
+    """Scripted model: each generate() pops the next Reply (or raises it if it's an
+    exception); with nothing scripted it answers FAKE_REPLY. Records every request."""
+
+    def __init__(self):
+        self.script: list[Any] = []
+        self.requests: list[dict] = []
+
+    def then(self, *replies) -> "FakeLLM":
+        self.script.extend(replies)
+        return self
+
+    async def generate(self, model, system, contents, tools):
+        self.requests.append(
+            {
+                "model": model,
+                "contents": copy.deepcopy(contents),
+                "tools": [t["name"] for t in tools],
+            }
+        )
+        if not self.script:
+            return text(FAKE_REPLY)
+        r = self.script.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def last_text(self) -> str:
+        """Everything sent to the model in the last request, as one string."""
+        return str(self.requests[-1]["contents"])
 
 
 @dataclass
@@ -80,6 +175,14 @@ class FakeBackend:
     receipts: list[tuple[str, str]] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
     down: bool = False
+    # A tiny REST state for the agent's tools (`call`).
+    products: dict[int, dict] = field(default_factory=dict)
+    cart: dict | None = None
+    lines: list[dict] = field(default_factory=list)
+    requests: list[dict] = field(default_factory=list)
+    rest: list[tuple[str, str, Any]] = field(default_factory=list)
+    expired_tokens: set[str] = field(default_factory=set)
+    fail: dict[str, ApiError] = field(default_factory=dict)  # "POST /path" -> error
 
     def add(
         self, phone, fname="Ann", lname="Admin", status="active", perms=MEMBER_PERMS
@@ -202,3 +305,137 @@ class FakeBackend:
     async def outbox_status(self, wa_message_id, status):
         self._check("outbox_status")
         self.receipts.append((wa_message_id, status))
+
+    # --- REST for the agent's tools ----------------------------------------------------
+
+    def product(self, name, price="3.49", vendor="Costco", active=True):
+        pid = len(self.products) + 1
+        self.products[pid] = {
+            "id": pid,
+            "name": name,
+            "price": price,
+            "is_active": active,
+            "vendor": {"id": 1, "name": vendor},
+        }
+        return pid
+
+    def open_cart(self, title="Weekly groceries"):
+        self.cart = {"id": 7, "title": title, "target_date": None, "status": "open"}
+
+    def _ref(self, uid):
+        u = self.users[uid]
+        return {"id": u.id, "name": f"{u.fname} {u.lname}"}
+
+    def _view(self, me):
+        groups: dict[str, list] = {}
+        for ln in self.lines:
+            p = self.products[ln["product_id"]]
+            groups.setdefault(p["vendor"]["name"], []).append(
+                {
+                    "id": ln["id"],
+                    "product": {"id": p["id"], "name": p["name"], "price": p["price"]},
+                    "quantity": ln["quantity"],
+                    "subtotal": f"{float(p['price']) * ln['quantity']:.2f}",
+                    "owner": self._ref(ln["owner"]),
+                    "can_edit": ln["owner"] == me.id
+                    or "cart:manage_any" in me.permissions,
+                    "added_at": "2026-12-10T10:00:00Z",
+                    "request": None,
+                }
+            )
+        total = sum(
+            float(self.products[ln["product_id"]]["price"]) * ln["quantity"]
+            for ln in self.lines
+        )
+        return {
+            **self.cart,
+            "created_by": self._ref(1),
+            "created_at": "2026-12-10T09:00:00Z",
+            "ordered_by": None,
+            "ordered_at": None,
+            "vendors": [
+                {"vendor": {"id": 1, "name": v}, "subtotal": "0", "items": items}
+                for v, items in groups.items()
+            ],
+            "pending_requests": [
+                {
+                    **r,
+                    "owner": self._ref(r["owner"]),
+                    "can_edit": r["owner"] == me.id,
+                    "added_at": "2026-12-10T10:00:00Z",
+                    "detail_score": 1,
+                }
+                for r in self.requests
+            ],
+            "totals": {"items": len(self.lines), "estimated_cost": f"{total:.2f}"},
+        }
+
+    async def call(self, method, path, *, token=None, **kw):
+        self._check(f"{method} {path}")
+        if token in self.expired_tokens:
+            self.expired_tokens.discard(token)  # identify hands out a fresh one
+            raise ApiError(401, {"code": None, "message": "expired"})
+        if f"{method} {path}" in self.fail:
+            raise self.fail[f"{method} {path}"]
+        me = self._by_token(token)
+        body = kw.get("json")
+        self.rest.append((method, path, body))
+        no_cart = ApiError(404, {"code": "no_open_cart", "message": "No open cart."})
+        if method == "GET" and path == "/carts/current":
+            if self.cart is None:
+                raise no_cart
+            return self._view(me)
+        if method == "GET" and path == "/products":
+            q = (kw.get("params") or {}).get("q", "").casefold()
+            items = [p for p in self.products.values() if q in p["name"].casefold()]
+            return {"items": items, "total": len(items)}
+        if m := re.fullmatch(r"/products/(\d+)", path):
+            p = self.products.get(int(m[1]))
+            if p is None:
+                raise ApiError(404, {"code": None, "message": "Not found."})
+            return p
+        if method == "POST" and re.fullmatch(r"/carts/\d+/items", path):
+            for ln in self.lines:
+                if ln["product_id"] == body["product_id"] and ln["owner"] == me.id:
+                    ln["quantity"] += body["quantity"]
+                    return ln
+            ln = {"id": len(self.lines) + 100, "owner": me.id, **body}
+            self.lines.append(ln)
+            return ln
+        if m := re.fullmatch(r"/carts/\d+/items/(\d+)", path):
+            ln = next(x for x in self.lines if x["id"] == int(m[1]))
+            if method == "DELETE":
+                self.lines.remove(ln)
+                return None
+            ln.update(body)
+            return ln
+        if method == "POST" and re.fullmatch(r"/carts/\d+/requests", path):
+            r = {"id": len(self.requests) + 500, "owner": me.id, **body}
+            for k in ("req_description", "req_brand", "req_url", "req_notes"):
+                r.setdefault(k, None)
+            r.setdefault("req_preferred_vendor", None)
+            r.setdefault("req_estimated_price", None)
+            self.requests.append(r)
+            return r
+        if method == "GET" and re.fullmatch(r"/carts/\d+/summary", path):
+            view = self._view(me)
+            return {
+                "cart_id": view["id"],
+                "status": view["status"],
+                "ordered_at": None,
+                "vendors": [
+                    {
+                        "vendor": g["vendor"],
+                        "subtotal": f"{sum(float(i['subtotal']) for i in g['items']):.2f}",
+                        "lines": [],
+                    }
+                    for g in view["vendors"]
+                ],
+                "grand_total": view["totals"]["estimated_cost"],
+            }
+        if path == "/auth/console-setup/link":
+            return {
+                "url": "https://console.example/setup?token=SECRET",
+                "expires_in_minutes": 30,
+            }
+        return {}

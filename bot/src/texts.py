@@ -36,11 +36,46 @@ PENDING = (
 DENIED = "Your request to join wasn't approved. Please talk to a household Admin."
 DEACTIVATED = "Your account is deactivated. Please talk to a household Admin."
 
-# --- Active members until the agent arrives (M10) ---
-COMING_SOON = (
-    "You're all set up. I can't take orders over WhatsApp just yet; that's coming "
-    "soon. I'll still send you updates here."
+# --- Agent (7.4-7.12) ---
+STUCK = "I got stuck — could you say that another way?"
+LLM_DOWN = "I can't think right now — please try again in a few minutes."
+QUOTA_OUT = (
+    "I've used up my thinking for today. Please try again tomorrow, or ask an Admin "
+    "to add it in the console."
 )
+BLOCKED = "Sorry, I can't help with that. Could you put it another way?"
+PHOTO_FAILED = "Sorry, I couldn't open that photo. Could you send it again?"
+START_OVER_WORDS = frozenset({"start over", "restart", "reset", "new chat"})
+STARTED_OVER = "Okay, starting fresh. What do you need?"
+CONFIRM_ASK = "{summary}\n\nShall I go ahead?"
+CONFIRM_MANY = "I'll make these changes:\n{lines}\n\nShall I go ahead?"
+BTN_CONFIRM = "Confirm"
+BTN_CANCEL = "Cancel"
+CANCELLED = "Okay, I didn't change anything."
+EXPIRED = "That confirmation has expired, so nothing changed. Please ask again."
+DONE = "Done. {lines}."
+PARTLY_DONE = "Done: {done}.\nNot done: {failed}"
+NOT_DONE = "That didn't work: {failed}"
+CHOOSE_BUTTON = "Choose"
+CONSOLE_LINK = (
+    "Here's your one-time link to set up the web console (valid for {minutes} "
+    "minutes):\n{url}"
+)
+NO_NO_WORDS = frozenset({"no", "n", "nope", "cancel", "stop", "👎"})
+
+# Backend errors in plain words (7.12); keys are the backend's error codes.
+ERRORS = {
+    "no_open_cart": "There's no open cart right now. An Admin needs to start one.",
+    "cart_closed": "The cart was just ordered, so nothing changed.",
+    "requests_pending": "{n} item requests still need a decision before checkout.",
+    "cart_empty": "The cart is empty, so there's nothing to order.",
+    "open_cart_exists": "There's already an open cart.",
+    "not_pending": "Someone already decided this request.",
+    "item_gone": "I couldn't find that any more — someone may have removed it.",
+    "not_yours": "That belongs to someone else, so only an Admin can change it.",
+    "conflict": "Someone changed the cart at the same moment. Please try again.",
+    "server": "Something went wrong on our side and nothing changed. Please try again.",
+}
 VOICE_NOT_SUPPORTED = (
     "Sorry, I can't listen to voice messages. Please type your message."
 )
@@ -54,8 +89,6 @@ JOIN_REQUEST = (
     "{name} ({phone}) wants to join the household ordering chat.\n\n"
     "Approve only adults who live outside the EEA, the UK and Switzerland."
 )
-JOIN_REQUESTS_WAITING = "{n} people are waiting to join. The oldest are below."
-JOIN_REQUESTS_WAITING_ONE = "Someone is waiting to join:"
 BTN_APPROVE = "Approve"
 BTN_DENY = "Deny"
 APPROVED_DONE = "Done: {name} is approved. I've sent them a welcome message."

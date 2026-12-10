@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from src.agent.llm import LLM, Gemini
 from src.backend import ApiError, Backend, BackendUnavailable, HttpBackend
 from src.config import Settings
 from src.inbound import Deps, handle
@@ -43,13 +44,18 @@ def create_app(
     settings: Settings | None = None,
     wa: WhatsApp | None = None,
     backend: Backend | None = None,
+    llm: LLM | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    store = Store(settings.bot_table, settings.dynamodb_endpoint)
     deps = Deps(
         settings=settings,
-        store=Store(settings.bot_table, settings.dynamodb_endpoint),
+        store=store,
         wa=wa or CloudWhatsApp(settings),
         backend=backend or HttpBackend(settings),
+        llm=llm
+        if llm is not None
+        else (Gemini(settings, store) if settings.gemini_api_key else None),
     )
     queue = (
         InboundQueue(settings.inbound_queue_url) if settings.inbound_queue_url else None

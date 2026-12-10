@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 
+from src.agent.llm import Gemini
 from src.backend import HttpBackend
 from src.config import Settings
 from src.inbound import Deps, handle
@@ -28,11 +29,13 @@ def _get_deps() -> Deps:
     global _deps
     if _deps is None:
         s = Settings()
+        store = Store(s.bot_table, s.dynamodb_endpoint)
         _deps = Deps(
             settings=s,
-            store=Store(s.bot_table, s.dynamodb_endpoint),
+            store=store,
             wa=CloudWhatsApp(s),
             backend=HttpBackend(s),
+            llm=Gemini(s, store) if s.gemini_api_key else None,
         )
     return _deps
 

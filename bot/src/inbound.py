@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from src import onboarding, texts
+from src.agent.llm import LLM
+from src.agent.loop import Run
 from src.backend import ApiError, Backend, BackendUnavailable, Identity
 from src.config import Settings
 from src.logutil import mask
@@ -22,8 +24,6 @@ from src.whatsapp.webhook import BUTTON, IGNORE, IMAGE, TEXT, VOICE, classify
 
 log = logging.getLogger("bot.inbound")
 
-JOIN_REQUESTS_SHOWN = 5
-
 
 @dataclass
 class Deps:
@@ -31,6 +31,7 @@ class Deps:
     store: Store
     wa: WhatsApp
     backend: Backend
+    llm: "LLM | None" = None  # None: no Gemini key configured
 
 
 async def handle(deps: Deps, msg: dict[str, Any]) -> None:
@@ -107,23 +108,48 @@ async def process(deps: Deps, msg: dict[str, Any]) -> None:
     elif who.state == "deactivated":
         await wa.send_text(msg["phone"], texts.DEACTIVATED)
     else:
-        await _active(deps, msg["phone"], who, kind, value)
+        await _active(deps, msg, who, kind, value)
 
 
-async def _active(deps: Deps, phone: str, who: Identity, kind: str, value: str) -> None:
-    wa = deps.wa
+# Template buttons (7.10) become ordinary requests to the agent.
+BUTTON_PROMPTS = {
+    "show_cart": "What's in the cart?",
+    "review": "Show me the item requests waiting for a decision.",
+}
+
+
+async def _active(
+    deps: Deps, msg: dict[str, Any], who: Identity, kind: str, value: str
+) -> None:
+    """Buttons with a known payload are handled in code; everything else goes to
+    the agent (design 7.2, 7.8)."""
+    wa, phone = deps.wa, msg["phone"]
+    run = Run(deps, phone, who)
     if kind == BUTTON:
         action, _, arg = value.partition(":")
         if action in ("approve", "deny") and arg.isdigit():
             await decide(deps, phone, who, int(arg), action == "approve")
+        elif action in ("confirm", "cancel") and arg:
+            await run.decide(arg, confirm=action == "confirm")
+        elif action == "pick" and arg.isdigit() and (title := run.picked(int(arg))):
+            await run.message(f"I pick {title}")
+        elif action in BUTTON_PROMPTS:
+            await run.message(BUTTON_PROMPTS[action])
         else:
-            await wa.send_text(phone, texts.COMING_SOON)  # confirm/pick: M10
+            await wa.send_text(phone, texts.EXPIRED)
     elif kind == VOICE:
         await wa.send_text(phone, texts.VOICE_NOT_SUPPORTED)
-    elif kind in (TEXT, IMAGE):
-        if who.can("user:approve"):
-            await send_join_requests(deps, phone, who)
-        await wa.send_text(phone, texts.COMING_SOON)
+    elif kind == TEXT:
+        await run.message(value)
+    elif kind == IMAGE:
+        media_id = ((msg["payload"].get("message") or {}).get("image") or {}).get("id")
+        try:
+            photo = await wa.download_media(str(media_id))
+        except WhatsAppError as e:
+            log.info("photo download failed: %s", e)
+            await wa.send_text(phone, texts.PHOTO_FAILED)
+            return
+        await run.message(value, photo)
     else:
         await wa.send_text(phone, texts.UNSUPPORTED)
 
@@ -138,26 +164,6 @@ def join_request_message(
             Button(f"deny:{user_id}", texts.BTN_DENY),
         ],
     )
-
-
-async def send_join_requests(deps: Deps, phone: str, who: Identity) -> None:
-    """Fallback for an Admin whose 24-hour window had closed when the request came
-    (no templates before M11): show what's waiting whenever they write."""
-    items = await deps.backend.join_requests(who.token, limit=JOIN_REQUESTS_SHOWN)
-    if not items:
-        return
-    total = len(items)
-    await deps.wa.send_text(
-        phone,
-        texts.JOIN_REQUESTS_WAITING_ONE
-        if total == 1
-        else texts.JOIN_REQUESTS_WAITING.format(n=total),
-    )
-    for r in items:
-        body, buttons = join_request_message(
-            f"{r['fname']} {r['lname']}", r["phone_number"], r["id"]
-        )
-        await deps.wa.send_buttons(phone, body, buttons)
 
 
 async def decide(
