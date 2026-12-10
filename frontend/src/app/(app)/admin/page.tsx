@@ -4,6 +4,7 @@ import { getMe } from "@/lib/api/server";
 const LINKS = [
   { href: "/admin/cart", perm: "cart:create", title: "Cart management", text: "Open a cart, resolve requests, check out." },
   { href: "/admin/catalog", perm: "catalog:manage", title: "Catalog", text: "Products, vendors and CSV import." },
+  { href: "/admin/members", perm: "user:approve", title: "Members", text: "Approve or deny people who asked to join on WhatsApp." },
   { href: "/admin/analytics", perm: "analytics:view", title: "Analytics", text: "Spend trends, top products and market basket." },
 ];
 

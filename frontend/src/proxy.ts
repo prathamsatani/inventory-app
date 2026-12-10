@@ -13,6 +13,6 @@ export function proxy(request: NextRequest) {
 // App routes only: skip api, Next internals, static files and the (auth) pages.
 export const config = {
   matcher: [
-    "/((?!api|_next|login|register|forgot-password|reset-password|favicon.ico|.*\\..*).*)",
+    "/((?!api|_next|login|console-setup|forgot-password|reset-password|favicon.ico|.*\\..*).*)",
   ],
 };

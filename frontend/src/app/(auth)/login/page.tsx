@@ -10,7 +10,8 @@ import { Button, FormError, Input } from "@/components/ui";
 function LoginForm() {
   const router = useRouter();
   const next = safeNext(useSearchParams().get("next"));
-  const { busy, error, fields, run } = useSubmit();
+  const { busy, error, fields, code, run } = useSubmit();
+  if (code === "no_console_access") return <UseWhatsApp />;
   return (
     <form
       className="space-y-4"
@@ -31,11 +32,23 @@ function LoginForm() {
       <Button type="submit" disabled={busy} className="w-full">
         {busy ? "Signing in…" : "Sign in"}
       </Button>
-      <p className="flex justify-between text-sm">
+      <p className="text-sm">
         <Link href="/forgot-password" className="underline">Forgot password?</Link>
-        <Link href={`/register?next=${encodeURIComponent(next)}`} className="underline">Create account</Link>
       </p>
+      <p className="text-sm text-muted">New here? Members join by sending a message to the household WhatsApp number.</p>
     </form>
+  );
+}
+
+function UseWhatsApp() {
+  return (
+    <div className="space-y-3">
+      <h2 className="text-lg font-semibold">Please use WhatsApp</h2>
+      <p>The console is for Admins. To add things to the shared cart, message the household WhatsApp number.</p>
+      <Button className="w-full" onClick={() => location.reload()}>
+        Sign in as someone else
+      </Button>
+    </div>
   );
 }
 

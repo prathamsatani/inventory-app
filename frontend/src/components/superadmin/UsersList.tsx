@@ -3,11 +3,12 @@ import Link from "next/link";
 import { useState } from "react";
 import { qs, useApi } from "@/lib/api/client";
 import type { Page, Role, UserAdmin } from "@/lib/api/types";
+import { STATUS_LABEL } from "@/components/superadmin/UserDetailScreen";
 import { Button, EmptyState, ErrorState, Input, Select, Table, Td, Th } from "@/components/ui";
 import { Loading, PAGE_SIZE, Pager } from "@/components/admin/Pager";
 
 export function UsersList() {
-  const [draft, setDraft] = useState({ q: "", role_id: "", is_active: "" });
+  const [draft, setDraft] = useState({ q: "", role_id: "", status: "" });
   const [applied, setApplied] = useState(draft);
   const [offset, setOffset] = useState(0);
   const roles = useApi<Role[]>("/roles", { shouldRetryOnError: false }); // needs rbac:manage; filter hidden otherwise
@@ -24,7 +25,7 @@ export function UsersList() {
           setOffset(0);
         }}
       >
-        <Input label="Search name or email" value={draft.q} onChange={(e) => setDraft({ ...draft, q: e.target.value })} />
+        <Input label="Search name, email or phone" value={draft.q} onChange={(e) => setDraft({ ...draft, q: e.target.value })} />
         {roles.data && (
           <Select label="Role" value={draft.role_id} onChange={(e) => setDraft({ ...draft, role_id: e.target.value })}>
             <option value="">All roles</option>
@@ -35,10 +36,13 @@ export function UsersList() {
             ))}
           </Select>
         )}
-        <Select label="Status" value={draft.is_active} onChange={(e) => setDraft({ ...draft, is_active: e.target.value })}>
-          <option value="">Active and inactive</option>
-          <option value="true">Active</option>
-          <option value="false">Inactive</option>
+        <Select label="Account" value={draft.status} onChange={(e) => setDraft({ ...draft, status: e.target.value })}>
+          <option value="">All accounts</option>
+          {Object.entries(STATUS_LABEL).map(([v, label]) => (
+            <option key={v} value={v}>
+              {label}
+            </option>
+          ))}
         </Select>
         <Button type="submit">Apply filters</Button>
       </form>
@@ -54,7 +58,7 @@ export function UsersList() {
             <thead>
               <tr>
                 <Th>Name</Th>
-                <Th>Email</Th>
+                <Th>WhatsApp / email</Th>
                 <Th>Role</Th>
                 <Th>Status</Th>
               </tr>
@@ -67,9 +71,9 @@ export function UsersList() {
                       {u.fname} {u.lname}
                     </Link>
                   </Td>
-                  <Td>{u.email}</Td>
+                  <Td>{[u.phone_number, u.email].filter(Boolean).join(" · ")}</Td>
                   <Td>{u.role.name}</Td>
-                  <Td>{u.is_active ? "Active" : "Inactive"}</Td>
+                  <Td>{STATUS_LABEL[u.status]}</Td>
                 </tr>
               ))}
             </tbody>
