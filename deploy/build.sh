@@ -1,6 +1,7 @@
 #!/bin/sh
-# Assemble clean Lambda code folders in .build/ for template.yaml, then:
-#   sam build && sam deploy            (first time: sam deploy --guided)
+# Assemble complete Lambda code folders (deps included, Linux arm64) in .build/ for
+# template.yaml, then `sam deploy` (no `sam build`: it would reinstall the console's
+# trimmed node_modules).
 set -eu
 cd "$(dirname "$0")/.."
 rm -rf .build && mkdir -p .build/api .build/bot .build/console
@@ -9,6 +10,8 @@ for svc in api:backend bot:bot; do
   out=".build/${svc%%:*}" src="${svc#*:}"
   cp -R "$src/main.py" "$src/src" "$src/run.sh" "$out/"
   (cd "$src" && uv export --no-dev --no-hashes --no-emit-project --quiet) > "$out/requirements.txt"
+  uv pip install --quiet --target "$out" -r "$out/requirements.txt" \
+    --python-platform aarch64-manylinux_2_28 --python-version 3.12  # Amazon Linux 2023 --only-binary :all:
 done
 find .build -name __pycache__ -prune -exec rm -rf {} +
 

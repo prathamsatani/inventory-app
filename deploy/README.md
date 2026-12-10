@@ -33,29 +33,34 @@ changes on every start.
 
 ## 2. Deploy to AWS
 
-Needs the AWS CLI (logged in), the SAM CLI, uv and Node 22. Everything stays inside
-the always-free tiers at household scale; the stack adds a $1 budget alert.
+Needs the AWS CLI (logged in), the SAM CLI (`uv tool install aws-sam-cli`), uv and
+Node 22. Everything stays inside the always-free tiers at household scale; the stack
+adds a $1 budget alert.
+
+Parameters live in `deploy/.env.aws` (git-ignored, chmod 600), one `Key=Value` per
+line: `JwtSecret`, `BotServiceKey` (same as bot/.env), `OriginVerify` (generate the
+three with `openssl rand -hex 32`), `WaPhoneNumberId`, `WaBusinessAccountId`,
+`WaAppSecret`, `WaAccessToken`, `WaVerifyToken`, `GeminiApiKey`, `HouseholdTimezone`,
+and optionally `AlertEmail` (budget and dead-letter alarms; confirm the SNS email).
 
 ```sh
-deploy/build.sh                    # assembles .build/{api,bot,console}
-sam build
-sam deploy --guided                # first time; answers go to samconfig.toml (git-ignored)
+deploy/build.sh      # .build/{api,bot,console}, Python deps as Linux arm64 wheels
+deploy/deploy.sh     # sam deploy, stack inventory-app; secrets masked in the output
 ```
 
-Parameters: secrets are `NoEcho` (generate `JwtSecret`, `BotServiceKey`,
-`OriginVerify` with `openssl rand -hex 32`); `WA_*` from the Meta app; `AlertEmail`
-for the budget and dead-letter alarms (confirm the SNS email). Leave `PublicUrl`
-empty the first time.
+No `sam build`: the folders are complete, and it would reinstall the console's
+trimmed node_modules.
 
 Then:
 
-1. **Second deploy:** copy the `ConsoleUrl` output into `PublicUrl` and run
-   `sam deploy` again (the API needs its public origin for CORS and links, and
+1. **Second deploy:** add `PublicUrl=<ConsoleUrl output>` to `deploy/.env.aws` and
+   run `deploy/deploy.sh` again (the API needs its public origin for CORS and links, and
    CloudFront's name is only known after the first deploy).
 2. **Roles and the first Superadmin**, from your laptop with AWS credentials
    (`init` only seeds; it never creates tables on AWS):
    ```sh
    cd backend
+   eval "$(aws configure export-credentials --format env)"   # `aws login` sessions need this for boto3
    export APP_TABLE=<AppTableName output> AUDIT_TABLE=<AuditTableName output> APP_ENV=production
    uv run python -m src.cli init
    uv run python -m src.cli create-superadmin --email … --fname … --lname … --phone +1…
@@ -65,11 +70,14 @@ Then:
 4. Check: the console loads at `ConsoleUrl`; `ConsoleUrl/api/v1/internal/identify`
    returns 404; `ApiFunctionUrl` without the origin header returns 403.
 
-Updates: `deploy/build.sh && sam build && sam deploy`.
+Updates: `deploy/build.sh && deploy/deploy.sh`.
 
-The Lambda Web Adapter layer version is the `WebAdapterLayerVersion` parameter;
-check the latest at github.com/awslabs/aws-lambda-web-adapter before the first
-deploy.
+The Lambda Web Adapter layer version is the `WebAdapterLayerVersion` parameter
+(30 = 1.1.0 in us-east-2 on 2026-12-09).
+
+New accounts have a Lambda concurrency limit of 10, so the template reserves none
+(AWS refuses reservations that leave fewer than 10 unreserved). Raise it for free
+in Service Quotas if it ever binds.
 
 ## 3. Backups
 
