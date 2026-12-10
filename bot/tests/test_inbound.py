@@ -1,11 +1,9 @@
-import asyncio
-
-from sqlalchemy import func, select
+import pytest
 
 from src import texts
-from src.inbound import InboundWorker
-from src.models import InboundMessage
-from tests.conftest import make_settings, receive, say, tap
+from src.backend import BackendUnavailable
+from src.inbound import handle
+from tests.conftest import make_settings, message, receive, say, tap
 from tests.fakes import ADMIN_PERMS
 
 ADMIN = "+15553330001"
@@ -64,13 +62,6 @@ async def test_messages_are_marked_read(deps, worker):
     deps.backend.add(MEMBER)
     m = await receive(deps, worker, MEMBER, body="hi")
     assert deps.wa.read == [m["id"]]
-
-
-async def test_processed_messages_are_marked(deps, worker):
-    deps.backend.add(MEMBER)
-    m = await receive(deps, worker, MEMBER, body="hi")
-    async with deps.sessions() as db:
-        assert (await db.get(InboundMessage, m["id"])).processed_at is not None
 
 
 # --- Approve / Deny buttons (design 7.8) ---
@@ -155,7 +146,7 @@ async def test_admin_with_nothing_waiting_gets_just_the_reply(deps, worker):
 
 async def test_rate_limit_warns_once_then_ignores(deps):
     deps.settings = make_settings(rate_limit_count=3)
-    worker = InboundWorker(deps)
+    worker = None
     deps.backend.add(MEMBER)
     for _ in range(6):
         await receive(deps, worker, MEMBER, body="hi")
@@ -164,74 +155,37 @@ async def test_rate_limit_warns_once_then_ignores(deps):
     assert deps.backend.calls.count("identify") == 3
 
 
-# --- pipeline guarantees ---
+# --- pipeline guarantees (ordering per phone is SQS FIFO's job: see test_webhook) ---
 
 
-async def _store(deps, phone, n):
-    from sqlalchemy.dialects.postgresql import insert
-
-    from tests.conftest import message
-
-    ms = [message(phone, body=f"msg {i}") for i in range(n)]
-    async with deps.sessions() as db:
-        for m in ms:
-            await db.execute(
-                insert(InboundMessage).values(
-                    wa_message_id=m["id"],
-                    phone=phone,
-                    type="text",
-                    payload={"message": m, "profile_name": None},
-                )
-            )
-            await db.commit()  # separate commits: distinct received_at
-    return ms
+def _msg(phone, body="hi"):
+    m = message(phone, body=body)
+    return {
+        "wa_message_id": m["id"],
+        "phone": phone,
+        "type": "text",
+        "payload": {"message": m, "profile_name": None},
+    }
 
 
-async def test_one_phone_is_processed_in_order(deps, worker):
-    deps.backend.add(MEMBER)
-    ms = await _store(deps, MEMBER, 5)
-    await worker.run_once(wait=True)
-    assert deps.wa.read == [m["id"] for m in ms]
-
-
-async def test_two_workers_never_process_a_message_twice(deps):
-    """Advisory lock per phone: a second bot process can't interleave."""
-    deps.backend.add(MEMBER)
-    await _store(deps, MEMBER, 6)
-    a, b = InboundWorker(deps), InboundWorker(deps)
-    await asyncio.gather(a.run_once(wait=True), b.run_once(wait=True))
-    await a.run_once(wait=True)
-    assert len(deps.wa.read) == 6
-    assert len(set(deps.wa.read)) == 6
-
-
-async def test_backend_down_keeps_messages_for_later(deps, worker):
+async def test_backend_down_leaves_the_message_for_a_retry(deps):
     deps.backend.add(MEMBER)
     deps.backend.down = True
-    m = await receive(deps, worker, MEMBER, body="hi")
-    async with deps.sessions() as db:
-        assert (await db.get(InboundMessage, m["id"])).processed_at is None
+    msg = _msg(MEMBER)
+    with pytest.raises(BackendUnavailable):  # SQS delivers it again later
+        await handle(deps, msg)
     assert deps.wa.sent == []
     deps.backend.down = False
-    worker._paused_until = 0  # skip the back-off
-    await worker.run_once(wait=True)
+    await handle(deps, msg)
     assert [s.body for s in deps.wa.to(MEMBER)] == [texts.COMING_SOON]
 
 
-async def test_unexpected_error_apologises_and_moves_on(deps, worker, monkeypatch):
+async def test_unexpected_error_apologises_and_moves_on(deps, monkeypatch):
     deps.backend.add(MEMBER)
 
     async def boom(phone):
         raise RuntimeError("bug")
 
     monkeypatch.setattr(deps.backend, "identify", boom)
-    m = await receive(deps, worker, MEMBER, body="hi")
+    await handle(deps, _msg(MEMBER))  # does not raise: the message is done
     assert [s.body for s in deps.wa.to(MEMBER)] == [texts.APOLOGY]
-    async with deps.sessions() as db:
-        assert (await db.get(InboundMessage, m["id"])).processed_at is not None
-        left = await db.scalar(
-            select(func.count())
-            .select_from(InboundMessage)
-            .where(InboundMessage.processed_at.is_(None))
-        )
-    assert left == 0

@@ -1,6 +1,9 @@
-from sqlalchemy import func, select
+import json
 
-from src.models import Contact, InboundMessage
+import boto3
+import httpx
+
+from main import create_app
 from src.whatsapp.webhook import (
     BUTTON,
     IGNORE,
@@ -13,7 +16,14 @@ from src.whatsapp.webhook import (
     phone_from_wa_id,
     valid_signature,
 )
-from tests.conftest import PHONE_NUMBER_ID, message, post_webhook, sign, webhook
+from tests.conftest import (
+    PHONE_NUMBER_ID,
+    make_settings,
+    message,
+    post_webhook,
+    sign,
+    webhook,
+)
 
 ANN = "+15551110001"
 
@@ -176,13 +186,11 @@ async def test_post_stores_message_and_opens_window(app_client, deps):
     m = message(ANN, body="hello")
     r = await post_webhook(app_client, webhook([m]))
     assert r.status_code == 200
-    async with deps.sessions() as db:
-        row = await db.get(InboundMessage, m["id"])
-        assert row.phone == ANN
-        assert row.processed_at is None
-        assert row.payload["message"]["text"]["body"] == "hello"
-        assert (await db.get(Contact, ANN)).last_inbound_at is not None
-    assert app_client.app.state.worker.wake.is_set()
+    row = deps.store.inbound(m["id"])
+    assert row["phone"] == ANN
+    assert row["payload"]["message"]["text"]["body"] == "hello"
+    assert deps.store.contact(ANN)["last_inbound_at"] is not None
+    assert deps.wa.read == [m["id"]]  # handled in the background (no queue)
 
 
 async def test_redelivery_is_stored_once(app_client, deps):
@@ -195,18 +203,12 @@ async def test_redelivery_is_stored_once(app_client, deps):
 async def test_window_starts_at_message_time_not_redelivery_time(app_client, deps):
     old = message(ANN, ts=1_700_000_000)
     await post_webhook(app_client, webhook([old]))
-    async with deps.sessions() as db:
-        first = (await db.get(Contact, ANN)).last_inbound_at
-    assert int(first.timestamp()) == 1_700_000_000
+    assert deps.store.contact(ANN)["last_inbound_at"] == 1_700_000_000
     await post_webhook(app_client, webhook([message(ANN, ts=1_700_000_500)]))
     await post_webhook(
         app_client, webhook([old])
     )  # late redelivery doesn't move it back
-    async with deps.sessions() as db:
-        assert (
-            int((await db.get(Contact, ANN)).last_inbound_at.timestamp())
-            == 1_700_000_500
-        )
+    assert deps.store.contact(ANN)["last_inbound_at"] == 1_700_000_500
 
 
 async def test_delivery_receipts_are_forwarded(app_client, deps):
@@ -237,5 +239,27 @@ def _json(b: bytes):
 
 
 async def _count(deps) -> int:
-    async with deps.sessions() as db:
-        return await db.scalar(select(func.count()).select_from(InboundMessage))
+    items = deps.store.table.scan()["Items"]
+    return sum(i["pk"].startswith("INBOUND#") for i in items)
+
+
+async def test_with_a_queue_messages_go_to_sqs_fifo_grouped_by_phone(deps):
+    sqs = boto3.client("sqs")
+    url = sqs.create_queue(QueueName="inbound.fifo", Attributes={"FifoQueue": "true"})[
+        "QueueUrl"
+    ]
+    app = create_app(
+        make_settings(inbound_queue_url=url), wa=deps.wa, backend=deps.backend
+    )
+    m = message(ANN, body="hello")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://bot") as c:
+        for _ in range(2):  # a redelivery is not queued again
+            assert (await post_webhook(c, webhook([m]))).status_code == 200
+    out = sqs.receive_message(
+        QueueUrl=url, MaxNumberOfMessages=10, AttributeNames=["MessageGroupId"]
+    )["Messages"]
+    assert len(out) == 1
+    assert out[0]["Attributes"]["MessageGroupId"] == ANN
+    assert json.loads(out[0]["Body"])["wa_message_id"] == m["id"]
+    assert deps.wa.sent == []  # the processor Lambda handles it, not the webhook

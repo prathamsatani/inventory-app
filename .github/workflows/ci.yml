@@ -10,24 +10,33 @@ jobs:
     defaults:
       run:
         working-directory: backend
-    services:
-      db:
-        image: postgres:16
-        env:
-          POSTGRES_DB: inventory
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run alembic upgrade head
-      - run: uv run alembic check # models and migrations agree
       - run: uv run python -m pytest -q
-      - run: uv run alembic downgrade base
+
+  bot:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run python -m pytest -q
+
+  template:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx cfn-lint template.yaml
 
   frontend:
     runs-on: ubuntu-latest

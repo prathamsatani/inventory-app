@@ -81,3 +81,29 @@ def test_responses_carry_request_id():
     r = TestClient(app).get("/api/openapi.json")
     assert r.status_code == 200
     assert len(r.headers["X-Request-ID"]) == 32
+
+
+def test_with_origin_verify_only_cloudfront_and_the_bot_get_in(client, monkeypatch):
+    import dataclasses
+
+    import main
+
+    monkeypatch.setattr(
+        main, "settings", dataclasses.replace(main.settings, origin_verify="s" * 32)
+    )
+    assert client.get("/healthz").status_code == 403  # straight to the Function URL
+    seen = {}
+
+    @main.app.get("/_client_ip_probe")
+    def probe(request: main.Request):
+        seen["ip"] = request.client.host
+        return {}
+
+    ok = client.get(
+        "/_client_ip_probe",
+        headers={
+            "X-Origin-Verify": "s" * 32,
+            "CloudFront-Viewer-Address": "[2001:db8::1]:443",
+        },
+    )
+    assert ok.status_code == 200 and seen["ip"] == "2001:db8::1"

@@ -10,7 +10,10 @@ const ORIGIN = process.env.API_ORIGIN ?? "http://localhost:8000";
 export async function serverGet<T>(path: string): Promise<{ status: number; data: T | null }> {
   const cookie = (await cookies()).toString();
   try {
-    const res = await fetch(`${ORIGIN}/api/v1${path}`, { headers: { cookie }, cache: "no-store" });
+    // On AWS the API's Function URL only answers requests carrying ORIGIN_VERIFY.
+    const verify = process.env.ORIGIN_VERIFY;
+    const headers: Record<string, string> = verify ? { cookie, "X-Origin-Verify": verify } : { cookie };
+    const res = await fetch(`${ORIGIN.replace(/\/$/, "")}/api/v1${path}`, { headers, cache: "no-store" });
     return { status: res.status, data: res.ok ? ((await res.json()) as T) : null };
   } catch {
     return { status: 0, data: null };

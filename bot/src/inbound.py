@@ -1,137 +1,52 @@
-"""Inbound worker and routing by account state (design 7.1, 7.2).
+"""Inbound processing and routing by account state (design 7.1, 7.2).
 
-The webhook only stores messages. This worker processes them: one phone's messages
-strictly in order (a Postgres advisory lock per phone, so a second bot process can't
-interleave them), different phones concurrently.
+The webhook only stores each message and queues it on SQS FIFO with the phone as
+the message group, so one phone's messages are handled strictly in order and
+different phones in parallel (this replaces the Postgres worker and its advisory
+locks). Without INBOUND_QUEUE_URL (local development) the webhook handles them in
+the background instead.
 """
 
-import asyncio
 import logging
+import time
 from dataclasses import dataclass
-from datetime import timedelta
-
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from typing import Any
 
 from src import onboarding, texts
 from src.backend import ApiError, Backend, BackendUnavailable, Identity
 from src.config import Settings
 from src.logutil import mask
-from src.models import Contact, InboundMessage
+from src.store import Store
 from src.whatsapp.client import Button, WhatsApp, WhatsAppError
 from src.whatsapp.webhook import BUTTON, IGNORE, IMAGE, TEXT, VOICE, classify
 
 log = logging.getLogger("bot.inbound")
 
-BACKOFF = timedelta(seconds=15)
 JOIN_REQUESTS_SHOWN = 5
 
 
 @dataclass
 class Deps:
     settings: Settings
-    engine: AsyncEngine
-    sessions: async_sessionmaker
+    store: Store
     wa: WhatsApp
     backend: Backend
 
 
-class InboundWorker:
-    def __init__(self, deps: Deps):
-        self.deps = deps
-        self.wake = asyncio.Event()
-        self._active: dict[str, asyncio.Task] = {}
-        self._sem = asyncio.Semaphore(deps.settings.worker_concurrency)
-        self._paused_until: float = 0.0  # loop time; set while the backend is down
+async def handle(deps: Deps, msg: dict[str, Any]) -> None:
+    """One queued message: {"wa_message_id", "phone", "type", "payload"}.
 
-    async def run(self) -> None:
-        while True:
-            try:
-                await self.run_once()
-            except Exception:
-                log.exception("inbound poll failed")
-            try:
-                await asyncio.wait_for(
-                    self.wake.wait(), self.deps.settings.worker_poll_seconds
-                )
-            except TimeoutError:
-                pass
-            self.wake.clear()
-
-    async def run_once(self, wait: bool = False) -> None:
-        """Start a drain task for each phone with unprocessed messages."""
-        loop = asyncio.get_running_loop()
-        if loop.time() < self._paused_until:
-            return
-        async with self.deps.sessions() as db:
-            phones = (
-                await db.scalars(
-                    select(InboundMessage.phone)
-                    .where(InboundMessage.processed_at.is_(None))
-                    .group_by(InboundMessage.phone)
-                    .order_by(func.min(InboundMessage.received_at))
-                    .limit(100)
-                )
-            ).all()
-        for phone in phones:
-            if phone not in self._active:
-                task = asyncio.create_task(self._drain(phone))
-                self._active[phone] = task
-                task.add_done_callback(lambda _t, p=phone: self._active.pop(p, None))
-        if wait and self._active:
-            await asyncio.gather(*self._active.values(), return_exceptions=True)
-
-    async def _drain(self, phone: str) -> None:
-        async with self._sem, self.deps.engine.connect() as lock_conn:
-            key = {"k": f"bot.inbound:{phone}"}
-            got = await lock_conn.scalar(
-                text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), key
-            )
-            await lock_conn.commit()
-            if not got:
-                return  # another process has this phone
-            try:
-                while await self._process_next(phone):
-                    pass
-            except Exception:
-                log.exception("inbound drain for %s stopped", mask(phone))
-            finally:
-                await lock_conn.execute(
-                    text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), key
-                )
-                await lock_conn.commit()
-
-    async def _process_next(self, phone: str) -> bool:
-        async with self.deps.sessions() as db:
-            msg = await db.scalar(
-                select(InboundMessage)
-                .where(
-                    InboundMessage.phone == phone, InboundMessage.processed_at.is_(None)
-                )
-                .order_by(InboundMessage.received_at, InboundMessage.wa_message_id)
-                .limit(1)
-            )
-            if msg is None:
-                return False
-            mid = msg.wa_message_id  # attributes expire on rollback
-            try:
-                await process(db, self.deps, msg)
-            except BackendUnavailable as e:
-                # Nothing decided: keep the message for later (NFR-REL-4).
-                await db.rollback()
-                log.warning("backend unavailable (%s); pausing inbound", e)
-                self._paused_until = (
-                    asyncio.get_running_loop().time() + BACKOFF.total_seconds()
-                )
-                return False
-            except Exception:
-                await db.rollback()
-                log.exception("failed to process message %s", mid)
-                await _safe_send(self.deps.wa, phone, texts.APOLOGY)
-                msg = await db.get(InboundMessage, mid)
-            msg.processed_at = func.now()
-            await db.commit()
-            return True
+    BackendUnavailable propagates, so SQS delivers the message again later and
+    nothing is lost (NFR-REL-4); after a few tries it lands in the dead-letter
+    queue. Any other error gets an apology and the message is done.
+    """
+    try:
+        await process(deps, msg)
+    except BackendUnavailable:
+        raise
+    except Exception:
+        log.exception("failed to process message %s", msg.get("wa_message_id"))
+        await _safe_send(deps.wa, msg["phone"], texts.APOLOGY)
 
 
 async def _safe_send(wa: WhatsApp, phone: str, body: str) -> None:
@@ -141,60 +56,58 @@ async def _safe_send(wa: WhatsApp, phone: str, body: str) -> None:
         log.warning("reply to %s failed: %s", mask(phone), e)
 
 
-async def within_rate_limit(db: AsyncSession, deps: Deps, phone: str) -> bool | None:
+def within_rate_limit(deps: Deps, phone: str) -> bool | None:
     """True: go ahead. None: the first message over the limit (warn once). False:
     ignore (NFR-SEC-11: 20 messages / 5 minutes)."""
     s = deps.settings
-    contact = await db.get(Contact, phone, with_for_update=True)
-    now = await db.scalar(select(func.now()))
-    if contact is None:  # stored by the webhook; only missing in odd cases
-        contact = Contact(phone=phone, last_inbound_at=now, rate_count=0)
-        db.add(contact)
-    window = timedelta(seconds=s.rate_limit_window_seconds)
-    if contact.rate_window_start is None or now - contact.rate_window_start >= window:
-        contact.rate_window_start, contact.rate_count = now, 1
+    contact = deps.store.contact(phone) or {}
+    now = int(time.time())
+    start, count = contact.get("rate_window_start"), contact.get("rate_count", 0)
+    if start is None or now - start >= s.rate_limit_window_seconds:
+        deps.store.save_rate(phone, now, 1)
         return True
-    contact.rate_count += 1
-    if contact.rate_count <= s.rate_limit_count:
+    count += 1
+    deps.store.save_rate(phone, start, count)
+    if count <= s.rate_limit_count:
         return True
-    return None if contact.rate_count == s.rate_limit_count + 1 else False
+    return None if count == s.rate_limit_count + 1 else False
 
 
-async def process(db: AsyncSession, deps: Deps, msg: InboundMessage) -> None:
-    kind, value = classify(msg.payload.get("message") or {})
+async def process(deps: Deps, msg: dict[str, Any]) -> None:
+    kind, value = classify(msg["payload"].get("message") or {})
     if kind == IGNORE:
         return
-    allowed = await within_rate_limit(db, deps, msg.phone)
+    allowed = within_rate_limit(deps, msg["phone"])
     if allowed is False:
         return
     wa = deps.wa
     try:
-        await wa.mark_read(msg.wa_message_id)
+        await wa.mark_read(msg["wa_message_id"])
     except WhatsAppError as e:
         log.info("mark_read failed: %s", e)
     if allowed is None:
-        await wa.send_text(msg.phone, texts.SLOW_DOWN)
+        await wa.send_text(msg["phone"], texts.SLOW_DOWN)
         return
 
-    who = await deps.backend.identify(msg.phone)
+    who = await deps.backend.identify(msg["phone"])
     if who.state == "unknown":
         await onboarding.handle(
-            db,
+            deps.store,
             wa,
             deps.backend,
-            msg.phone,
+            msg["phone"],
             kind,
             value,
-            msg.payload.get("profile_name"),
+            msg["payload"].get("profile_name"),
         )
     elif who.state == "pending":
-        await wa.send_text(msg.phone, texts.PENDING)
+        await wa.send_text(msg["phone"], texts.PENDING)
     elif who.state == "denied":
-        await wa.send_text(msg.phone, texts.DENIED)
+        await wa.send_text(msg["phone"], texts.DENIED)
     elif who.state == "deactivated":
-        await wa.send_text(msg.phone, texts.DEACTIVATED)
+        await wa.send_text(msg["phone"], texts.DEACTIVATED)
     else:
-        await _active(deps, msg.phone, who, kind, value)
+        await _active(deps, msg["phone"], who, kind, value)
 
 
 async def _active(deps: Deps, phone: str, who: Identity, kind: str, value: str) -> None:
