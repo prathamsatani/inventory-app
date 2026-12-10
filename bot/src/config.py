@@ -7,25 +7,24 @@ SecretStr, so they never appear in reprs or logs.
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEV_DATABASE_URL = "postgresql+psycopg://postgres@localhost:5432/inventory"
 
-
-class DatabaseSettings(BaseSettings):
-    """Only what Alembic and the maintenance CLI need (no WhatsApp secrets)."""
-
+class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    bot_database_url: str = DEV_DATABASE_URL
-
-
-class Settings(DatabaseSettings):
     app_env: str = "development"
+
+    # Storage and queue (design 7.11). No INBOUND_QUEUE_URL: handle messages in the
+    # webhook process (local development).
+    bot_table: str = "inventory-bot"
+    dynamodb_endpoint: str | None = None
+    inbound_queue_url: str | None = None
 
     # Backend
     api_origin: str = "http://localhost:8000"
     bot_service_key: SecretStr
+    origin_verify: SecretStr | None = None  # ORIGIN_VERIFY: see backend main.py
     api_timeout_seconds: float = 10.0
 
     # WhatsApp Cloud API
@@ -50,13 +49,12 @@ class Settings(DatabaseSettings):
     session_idle_minutes: int = 30
 
     # Pipeline tuning (design 7.1, 7.10, 7.12)
-    worker_concurrency: int = 8
-    worker_poll_seconds: float = 2.0
-    outbox_poll_seconds: float = 5.0
+    outbox_poll_seconds: float = 5.0  # local development only
     outbox_batch: int = 20
     rate_limit_count: int = 20
     rate_limit_window_seconds: int = 300
-    # Start as many background loops as configured; tests switch them off.
+    # Local development: poll the outbox in the webhook process. Off on AWS (a
+    # stream-triggered Lambda dispatches) and in tests.
     run_workers: bool = True
 
     @field_validator("api_origin", "wa_graph_base")

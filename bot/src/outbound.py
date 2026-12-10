@@ -9,16 +9,14 @@ templates there instead.
 
 import asyncio
 import logging
+import time
 from datetime import timedelta
 from typing import Any
-
-from sqlalchemy import func, select
 
 from src import texts
 from src.backend import ApiError, BackendUnavailable
 from src.inbound import Deps, join_request_message
 from src.logutil import mask
-from src.models import Contact
 from src.whatsapp.client import Button, WhatsAppError
 
 log = logging.getLogger("bot.outbound")
@@ -50,7 +48,18 @@ class Dispatcher:
     def __init__(self, deps: Deps):
         self.deps = deps
 
+    async def drain(self) -> int:
+        """Claim and send until the outbox is empty (one Lambda invocation, woken by
+        a new notification or the 1-minute schedule)."""
+        total = 0
+        while (n := await self.run_once()) > 0:
+            total += n
+            if n < self.deps.settings.outbox_batch:
+                break
+        return total
+
     async def run(self) -> None:
+        """Local development only: poll forever."""
         delay = self.deps.settings.outbox_poll_seconds
         while True:
             try:
@@ -70,13 +79,8 @@ class Dispatcher:
         return len(items)
 
     async def window_open(self, phone: str) -> bool:
-        async with self.deps.sessions() as db:
-            last = await db.scalar(
-                select(Contact.last_inbound_at).where(Contact.phone == phone)
-            )
-            return (
-                last is not None and last > await db.scalar(select(func.now())) - WINDOW
-            )
+        last = (self.deps.store.contact(phone) or {}).get("last_inbound_at")
+        return last is not None and last > time.time() - WINDOW.total_seconds()
 
     async def deliver(self, item: dict[str, Any]) -> None:
         phone = item["recipient"]["phone"]

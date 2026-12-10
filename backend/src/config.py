@@ -17,6 +17,7 @@ class Settings:
     bot_service_key: str | None
     channel_token_minutes: int
     console_url: str
+    origin_verify: str | None
 
     @property
     def is_prod(self) -> bool:
@@ -49,6 +50,9 @@ def load(env=os.environ) -> Settings:
         bot_service_key=env.get("BOT_SERVICE_KEY") or None,
         channel_token_minutes=int(env.get("CHANNEL_TOKEN_MINUTES", 10)),
         console_url=(env.get("CONSOLE_URL") or frontend_url).rstrip("/"),
+        # Set on AWS: the Function URL is public, so only requests carrying this
+        # secret (added by CloudFront, or by the bot) are served.
+        origin_verify=env.get("ORIGIN_VERIFY") or None,
     )
 
 

@@ -1,9 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy.dialects.postgresql import insert
-
 from src import texts
-from src.models import Contact
 from src.outbound import OUTSIDE_WINDOW, Dispatcher, render
 from src.whatsapp.client import WhatsAppError
 from tests.conftest import say, tap
@@ -25,16 +22,10 @@ def _item(type_, data=None, message="plain message", phone=ADMIN, fname="Ann"):
 
 
 async def _window(deps, phone, hours_ago):
-    async with deps.sessions() as db:
-        at = datetime.now(UTC) - timedelta(hours=hours_ago)
-        await db.execute(
-            insert(Contact)
-            .values(phone=phone, last_inbound_at=at)
-            .on_conflict_do_update(
-                index_elements=["phone"], set_={"last_inbound_at": at}
-            )
-        )
-        await db.commit()
+    at = datetime.now(UTC) - timedelta(hours=hours_ago)
+    deps.store.table.put_item(
+        Item={"pk": f"CONTACT#{phone}", "last_inbound_at": int(at.timestamp())}
+    )
 
 
 # --- rendering ---

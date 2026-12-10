@@ -4,19 +4,15 @@
 """
 
 import re
-from datetime import timedelta
-
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+import time
 
 from src import texts
 from src.backend import ApiError, Backend
-from src.models import Onboarding
+from src.store import ONBOARDING_IDLE, Onboarding, Store
 from src.whatsapp.client import TITLE_MAX, Button, WhatsApp
 from src.whatsapp.webhook import BUTTON, TEXT
 
 NAME, LNAME, CONFIRM = "name", "lname", "confirm"
-IDLE = timedelta(hours=24)
 PART_MAX = 50  # backend JoinIn: fname/lname 1..50
 
 P_PROFILE, P_TYPE, P_JOIN, P_RENAME = (
@@ -58,7 +54,7 @@ def parse_last_name(text: str) -> str | None:
 
 
 async def handle(
-    db: AsyncSession,
+    store: Store,
     wa: WhatsApp,
     backend: Backend,
     phone: str,
@@ -66,19 +62,17 @@ async def handle(
     value: str,
     profile_name: str | None,
 ) -> None:
-    row = await db.get(Onboarding, phone, with_for_update=True)
-    if row is not None and row.updated_at < await db.scalar(select(func.now())) - IDLE:
-        await db.delete(row)  # idle for a day: start again
-        await db.flush()
-        row = None
+    row = store.onboarding(phone)
+    if row is not None and row.updated_at < time.time() - ONBOARDING_IDLE:
+        row = None  # idle for a day: start again (TTL removes the old row later)
     if row is None:
-        await _greet(db, wa, phone, profile_name)
+        await _greet(store, wa, phone, profile_name)
         return
 
-    row.updated_at = func.now()
     if kind not in (TEXT, BUTTON):
         await wa.send_text(phone, texts.TYPE_PLEASE)
         await _prompt(wa, row)
+        store.save_onboarding(row)
         return
 
     if row.step == NAME:
@@ -86,14 +80,15 @@ async def handle(
     elif row.step == LNAME:
         await _on_last_name(wa, row, kind, value)
     else:
-        await _on_confirm(db, wa, backend, row, kind, value)
+        if await _on_confirm(store, wa, backend, row, kind, value):
+            return  # joined (or already had an account): the row is gone
+    store.save_onboarding(row)
 
 
-async def _greet(db: AsyncSession, wa: WhatsApp, phone: str, profile_name: str | None):
+async def _greet(store: Store, wa: WhatsApp, phone: str, profile_name: str | None):
     parsed = parse_name(profile_name) if profile_name else None
     usable = " ".join(parsed) if parsed and parsed[1] else None
-    db.add(Onboarding(phone=phone, step=NAME, profile_name=usable))
-    await db.flush()
+    store.save_onboarding(Onboarding(phone=phone, step=NAME, profile_name=usable))
     if usable:
         title = texts.BTN_USE_PROFILE.format(name=usable)
         if len(title) > TITLE_MAX:
@@ -154,37 +149,36 @@ async def _on_last_name(wa: WhatsApp, row: Onboarding, kind: str, value: str) ->
 
 
 async def _on_confirm(
-    db: AsyncSession,
+    store: Store,
     wa: WhatsApp,
     backend: Backend,
     row: Onboarding,
     kind: str,
     value: str,
-) -> None:
+) -> bool:
+    """True when the row was deleted."""
     word = value.strip().lower().strip(".!") if kind == TEXT else ""
     if value == P_JOIN or word in texts.YES_WORDS or word == "ask to join":
-        await _join(db, wa, backend, row)
-    elif value == P_RENAME or word in ("no", "change", "change name", "change my name"):
+        return await _join(store, wa, backend, row)
+    if value == P_RENAME or word in ("no", "change", "change name", "change my name"):
         row.step, row.fname, row.lname = NAME, None, None
-        await _prompt(wa, row)
-    else:
-        await _prompt(wa, row)
+    await _prompt(wa, row)
+    return False
 
 
-async def _join(
-    db: AsyncSession, wa: WhatsApp, backend: Backend, row: Onboarding
-) -> None:
+async def _join(store: Store, wa: WhatsApp, backend: Backend, row: Onboarding) -> bool:
     try:
         await backend.join(row.phone, row.fname, row.lname)
     except ApiError as e:
         if e.status == 409:  # phone_taken: a second device or a double tap
-            await db.delete(row)
+            store.delete_onboarding(row.phone)
             await wa.send_text(row.phone, texts.JOIN_ALREADY)
-            return
+            return True
         if e.status == 422:
             row.step, row.fname, row.lname = NAME, None, None
             await wa.send_text(row.phone, texts.NAME_INVALID)
-            return
+            return False
         raise
-    await db.delete(row)
+    store.delete_onboarding(row.phone)
     await wa.send_text(row.phone, texts.JOIN_SENT)
+    return True

@@ -1,6 +1,9 @@
-"""Bot service: WhatsApp webhook, /healthz, and the background workers (design 7.1).
+"""Bot service: WhatsApp webhook and /healthz (design 7.1).
 
-Run: uv run uvicorn main:app --port 8100
+On AWS this app runs in the webhook Lambda (Lambda Web Adapter); src/lambdas.py holds
+the queue processor and the outbox dispatcher. Locally:
+    uv run uvicorn main:app --port 8100
+handles messages and polls the outbox in this process.
 """
 
 import asyncio
@@ -12,15 +15,13 @@ from datetime import UTC, datetime
 
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from sqlalchemy import func, text
-from sqlalchemy.dialects.postgresql import insert
 
 from src.backend import ApiError, Backend, BackendUnavailable, HttpBackend
 from src.config import Settings
-from src.db import make_engine, make_sessionmaker
-from src.inbound import Deps, InboundWorker
-from src.models import Contact, InboundMessage
+from src.inbound import Deps, handle
 from src.outbound import Dispatcher
+from src.queue import InboundQueue
+from src.store import Store
 from src.whatsapp.client import CloudWhatsApp, WhatsApp
 from src.whatsapp.webhook import StatusUpdate, parse, valid_signature
 
@@ -30,11 +31,11 @@ MAX_BODY = 1_000_000  # webhook payloads are a few KB; media comes by id
 RECEIPTS = ("delivered", "read", "failed")
 
 
-def _sent_at(message: dict) -> datetime | None:
+def _sent_at(message: dict) -> int | None:
     """Meta's unix timestamp: the 24-hour window starts when the user wrote."""
     try:
-        return datetime.fromtimestamp(int(message["timestamp"]), UTC)
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return int(message["timestamp"])
+    except (KeyError, TypeError, ValueError):
         return None
 
 
@@ -44,15 +45,15 @@ def create_app(
     backend: Backend | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    engine = make_engine(settings.bot_database_url)
     deps = Deps(
         settings=settings,
-        engine=engine,
-        sessions=make_sessionmaker(engine),
+        store=Store(settings.bot_table, settings.dynamodb_endpoint),
         wa=wa or CloudWhatsApp(settings),
         backend=backend or HttpBackend(settings),
     )
-    worker = InboundWorker(deps)
+    queue = (
+        InboundQueue(settings.inbound_queue_url) if settings.inbound_queue_url else None
+    )
     dispatcher = Dispatcher(deps)
     secret = settings.wa_app_secret.get_secret_value().encode()
 
@@ -60,10 +61,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         tasks = []
         if settings.run_workers:
-            tasks = [
-                asyncio.create_task(worker.run(), name="inbound"),
-                asyncio.create_task(dispatcher.run(), name="outbound"),
-            ]
+            tasks = [asyncio.create_task(dispatcher.run(), name="outbound")]
         yield
         for t in tasks:
             t.cancel()
@@ -71,10 +69,9 @@ def create_app(
         for client in (deps.wa, deps.backend):
             if hasattr(client, "aclose"):
                 await client.aclose()
-        await engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.deps, app.state.worker, app.state.dispatcher = deps, worker, dispatcher
+    app.state.deps, app.state.dispatcher = deps, dispatcher
 
     @app.get("/wa/webhook")
     async def verify(request: Request):
@@ -103,40 +100,23 @@ def create_app(
         except ValueError:
             return Response(status_code=400)
         messages, statuses = parse(payload, settings.wa_phone_number_id)
-        if messages:
-            async with deps.sessions() as db:
-                for m in messages:
-                    # Redeliveries hit the primary key and are ignored (FR-BOT-14).
-                    await db.execute(
-                        insert(InboundMessage)
-                        .values(
-                            wa_message_id=m.wa_message_id,
-                            phone=m.phone,
-                            type=m.type,
-                            payload={
-                                "message": m.message,
-                                "profile_name": m.profile_name,
-                            },
-                        )
-                        .on_conflict_do_nothing(index_elements=["wa_message_id"])
-                    )
-                    at = min(
-                        _sent_at(m.message) or datetime.now(UTC), datetime.now(UTC)
-                    )
-                    stmt = insert(Contact).values(phone=m.phone, last_inbound_at=at)
-                    await db.execute(
-                        stmt.on_conflict_do_update(
-                            index_elements=["phone"],
-                            set_={
-                                "last_inbound_at": func.greatest(
-                                    Contact.last_inbound_at,
-                                    stmt.excluded.last_inbound_at,
-                                )
-                            },
-                        )
-                    )
-                await db.commit()
-            worker.wake.set()
+        now = int(datetime.now(UTC).timestamp())
+        for m in messages:
+            msg = {
+                "wa_message_id": m.wa_message_id,
+                "phone": m.phone,
+                "type": m.type,
+                "payload": {"message": m.message, "profile_name": m.profile_name},
+            }
+            # Stored before we answer 200; redeliveries are ignored (FR-BOT-14).
+            new = deps.store.save_inbound(msg)
+            deps.store.touch_contact(m.phone, min(_sent_at(m.message) or now, now))
+            if not new:
+                continue
+            if queue:
+                queue.send(msg)
+            else:
+                background.add_task(handle, deps, msg)
         receipts = [s for s in statuses if s.status in RECEIPTS]
         if receipts:
             background.add_task(_forward_receipts, deps.backend, receipts)
@@ -145,9 +125,7 @@ def create_app(
     @app.get("/healthz")
     async def healthz():
         try:
-            async with engine.connect() as conn:
-                # Also proves the migrations ran (schema bot is in place).
-                await conn.execute(text("SELECT 1 FROM bot.inbound_messages LIMIT 0"))
+            deps.store.ping()
         except Exception:  # noqa: BLE001 - any failure means unhealthy
             return JSONResponse({"status": "db_unavailable"}, status_code=503)
         return {"status": "ok"}

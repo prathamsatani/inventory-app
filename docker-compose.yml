@@ -1,15 +1,14 @@
-# Local development database only. The full stack is docker-compose.prod.yml (deploy/README.md).
+# Local development only: DynamoDB Local for the API and the bot. Then
+#   cd backend && DYNAMODB_ENDPOINT=http://localhost:8001 uv run python -m src.cli init
+# AWS deployment: template.yaml and deploy/README.md.
 services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: inventory
-      POSTGRES_HOST_AUTH_METHOD: trust # dev only; bound to localhost below
-    ports: ["127.0.0.1:5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres"]
-      interval: 5s
+  dynamodb:
+    image: amazon/dynamodb-local
+    user: root  # the image's default user can't write the named volume
+    working_dir: /home/dynamodblocal
+    command: -jar DynamoDBLocal.jar -sharedDb -dbPath /data
+    ports: ["127.0.0.1:8001:8000"]
+    volumes: [ddb:/data]
 
 volumes:
-  pgdata:
+  ddb:

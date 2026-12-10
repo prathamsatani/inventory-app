@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import time
@@ -43,6 +44,17 @@ for r in (
 
 @app.middleware("http")
 async def origin_check(request: Request, call_next):
+    if settings.origin_verify:
+        # AWS: refuse anything that bypassed CloudFront (or isn't the bot).
+        sent = request.headers.get("x-origin-verify", "")
+        if not hmac.compare_digest(sent.encode(), settings.origin_verify.encode()):
+            return JSONResponse(errors._body("forbidden", "Forbidden."), 403)
+        # The real client, as CloudFront saw it ("ip:port", IPv6 in brackets), for
+        # the login rate limit and the audit log.
+        viewer = request.headers.get("cloudfront-viewer-address")
+        if viewer:
+            host = viewer.rsplit(":", 1)[0].strip("[]")
+            request.scope["client"] = (host, 0)
     # CSRF (design 10): a browser always sends Origin on cross-site writes; reject any
     # that isn't the frontend. No Origin (server-side, CLI, tests) passes.
     origin = request.headers.get("origin")

@@ -8,3 +8,6 @@ docs/
 .env
 .env.*
 !.env.example
+.build/
+.aws-sam/
+samconfig.toml

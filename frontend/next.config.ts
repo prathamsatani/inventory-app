@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
+  // A self-contained server for the console Lambda (deploy/build.sh).
+  output: "standalone",
   async rewrites() {
     return [
       {

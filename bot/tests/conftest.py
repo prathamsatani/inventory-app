@@ -1,45 +1,47 @@
-"""Bot test harness: a real Postgres test database (schema bot, migrated once per
-session), FakeWhatsApp and FakeBackend. Nothing here reads bot/.env.
+"""Bot test harness: DynamoDB and SQS mocked in memory by moto (a fresh table per
+test), FakeWhatsApp and FakeBackend. Nothing here reads bot/.env.
 
-- TEST_PG_URL / BOT_TEST_DB pick the server and database (default bot_test).
-- `deps`: Deps wired to the fakes; tables are truncated before each test.
-- `app_client`: httpx client for the FastAPI app (workers off).
+- `deps`: Deps wired to the fakes and the mocked table.
+- `app_client`: httpx client for the FastAPI app (workers off, no queue: messages
+  are handled in the background as in local development).
 - `webhook(...)`: build a signed webhook POST body.
+- `receive(...)`: store a message as the webhook would and handle it, as the queue
+  processor would.
 """
 
 import hashlib
 import hmac
 import json
 import os
-import pathlib
 import time
 
-BASE_URL = os.environ.get("TEST_PG_URL", "postgresql+psycopg://postgres@localhost:5432")
-TEST_DB = os.environ.get("BOT_TEST_DB", "bot_test")
-DB_URL = f"{BASE_URL}/{TEST_DB}"
-os.environ["BOT_DATABASE_URL"] = DB_URL  # read by alembic/env.py
+os.environ.update(
+    AWS_ACCESS_KEY_ID="testing",
+    AWS_SECRET_ACCESS_KEY="testing",
+    AWS_DEFAULT_REGION="us-east-1",
+)
+for var in ("DYNAMODB_ENDPOINT", "SQS_ENDPOINT", "INBOUND_QUEUE_URL"):
+    os.environ.pop(var, None)
 
 import httpx
 import pytest
-from alembic.config import Config
-from sqlalchemy import create_engine, text
+from moto import mock_aws
 
-from alembic import command
 from main import create_app
 from src.config import Settings
-from src.db import make_engine, make_sessionmaker
-from src.inbound import Deps, InboundWorker
+from src.inbound import Deps, handle
+from src.store import Store
 from tests.fakes import FakeBackend, FakeWhatsApp
 
 APP_SECRET = "test-app-secret"
 PHONE_NUMBER_ID = "123456789"
-ROOT = pathlib.Path(__file__).parent.parent
+TABLE = "bot-test"
 
 
 def make_settings(**over) -> Settings:
     values = {
         "bot_service_key": "k" * 32,
-        "bot_database_url": DB_URL,
+        "bot_table": TABLE,
         "wa_phone_number_id": PHONE_NUMBER_ID,
         "wa_app_secret": APP_SECRET,
         "wa_access_token": "test-access-token",
@@ -50,33 +52,19 @@ def make_settings(**over) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-@pytest.fixture(scope="session")
-def _test_db():
-    admin = create_engine(f"{BASE_URL}/postgres", isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{TEST_DB}" WITH (FORCE)'))
-        conn.execute(text(f'CREATE DATABASE "{TEST_DB}"'))
-    admin.dispose()
-    command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
-
-
-@pytest.fixture(scope="session")
-async def engine(_test_db):
-    eng = make_engine(DB_URL)
-    yield eng
-    await eng.dispose()
+@pytest.fixture
+def aws():
+    with mock_aws():
+        yield
 
 
 @pytest.fixture
-async def deps(engine):
-    async with engine.begin() as conn:
-        await conn.execute(
-            text("TRUNCATE bot.inbound_messages, bot.contacts, bot.onboarding")
-        )
+def deps(aws):
+    store = Store(TABLE)
+    store.create_table()
     return Deps(
         settings=make_settings(),
-        engine=engine,
-        sessions=make_sessionmaker(engine),
+        store=store,
         wa=FakeWhatsApp(),
         backend=FakeBackend(),
     )
@@ -84,7 +72,8 @@ async def deps(engine):
 
 @pytest.fixture
 def worker(deps):
-    return InboundWorker(deps)
+    """Kept so tests read as before: the queue processor is just handle()."""
+    return
 
 
 @pytest.fixture
@@ -163,32 +152,17 @@ async def post_webhook(client, body: bytes, signature: str | None = "auto"):
 async def receive(
     deps, worker, phone: str, kind: str = "text", profile_name=None, **content
 ):
-    """Store one inbound message as the webhook would, then let the worker run."""
-    from datetime import UTC, datetime
-
-    from sqlalchemy.dialects.postgresql import insert
-
-    from src.models import Contact, InboundMessage
-
+    """Store one inbound message as the webhook would, then handle it."""
     m = message(phone, kind, **content)
-    async with deps.sessions() as db:
-        await db.execute(
-            insert(InboundMessage).values(
-                wa_message_id=m["id"],
-                phone=phone,
-                type=m["type"],
-                payload={"message": m, "profile_name": profile_name},
-            )
-        )
-        await db.execute(
-            insert(Contact)
-            .values(phone=phone, last_inbound_at=datetime.now(UTC))
-            .on_conflict_do_update(
-                index_elements=["phone"], set_={"last_inbound_at": datetime.now(UTC)}
-            )
-        )
-        await db.commit()
-    await worker.run_once(wait=True)
+    msg = {
+        "wa_message_id": m["id"],
+        "phone": phone,
+        "type": m["type"],
+        "payload": {"message": m, "profile_name": profile_name},
+    }
+    deps.store.save_inbound(msg)
+    deps.store.touch_contact(phone, int(time.time()))
+    await handle(deps, msg)
     return m
 
 

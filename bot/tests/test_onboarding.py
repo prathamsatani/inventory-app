@@ -1,9 +1,4 @@
-from datetime import timedelta
-
-from sqlalchemy import update
-
 from src import texts
-from src.models import Onboarding
 from src.onboarding import (
     P_JOIN,
     P_PROFILE,
@@ -107,8 +102,7 @@ async def test_full_sign_up_by_typing(deps, worker):
     assert [(u.fname, u.lname, u.status) for u in joined] == [
         ("Priya", "Shah", "pending")
     ]
-    async with deps.sessions() as db:
-        assert await db.get(Onboarding, NEW) is None
+    assert deps.store.onboarding(NEW) is None
 
 
 async def test_sign_up_with_profile_button(deps, worker):
@@ -137,8 +131,7 @@ async def test_unreadable_name_asks_again(deps, worker):
     await say(deps, worker, NEW, "hi")
     [again] = await say(deps, worker, NEW, "12345")
     assert again.body == texts.NAME_INVALID
-    async with deps.sessions() as db:
-        assert (await db.get(Onboarding, NEW)).step == "name"
+    assert deps.store.onboarding(NEW).step == "name"
 
 
 async def test_change_name_starts_over(deps, worker):
@@ -189,20 +182,18 @@ async def test_phone_taken_on_join_is_handled(deps, worker, monkeypatch):
     monkeypatch.setattr(deps.backend, "identify", still_unknown)
     [reply] = await tap(deps, worker, NEW, P_JOIN)
     assert reply.body == texts.JOIN_ALREADY
-    async with deps.sessions() as db:
-        assert await db.get(Onboarding, NEW) is None
+    assert deps.store.onboarding(NEW) is None
 
 
 async def test_idle_sign_up_starts_again_after_a_day(deps, worker):
     await say(deps, worker, NEW, "hi")
     await say(deps, worker, NEW, "Priya Shah")
-    async with deps.sessions() as db:
-        await db.execute(
-            update(Onboarding).values(
-                updated_at=Onboarding.updated_at - timedelta(hours=25)
-            )
-        )
-        await db.commit()
+    row = deps.store.onboarding(NEW)
+    deps.store.table.update_item(
+        Key={"pk": f"ONBOARD#{NEW}"},
+        UpdateExpression="SET updated_at = :t",
+        ExpressionAttributeValues={":t": row.updated_at - 25 * 3600},
+    )
     [greet] = await say(deps, worker, NEW, "yes")
     assert greet.body.startswith("Hi! I'm")
     assert "join" not in deps.backend.calls

@@ -77,12 +77,14 @@ def _user_exists(db, email: str) -> bool:
 
 
 def init() -> None:
-    try:
-        create_tables()
-        print("Created tables.")
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "ResourceInUseException":
-            raise
+    # On AWS the tables come from template.yaml; only DynamoDB Local needs them made.
+    if os.environ.get("DYNAMODB_ENDPOINT"):
+        try:
+            create_tables()
+            print("Created tables.")
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceInUseException":
+                raise
     seed_rbac(Session())
     print("Roles and permissions ready.")
 

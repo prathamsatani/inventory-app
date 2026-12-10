@@ -64,9 +64,17 @@ class Backend(Protocol):
 
 class HttpBackend:
     def __init__(self, settings: Settings, http: httpx.AsyncClient | None = None):
+        # On AWS the bot calls the API's Function URL directly, which only answers
+        # requests carrying the origin secret (CloudFront adds it for browsers).
+        origin = (
+            settings.origin_verify.get_secret_value()
+            if settings.origin_verify
+            else None
+        )
         self._http = http or httpx.AsyncClient(
             base_url=f"{settings.api_origin}/api/v1",
             timeout=settings.api_timeout_seconds,
+            headers={"X-Origin-Verify": origin} if origin else None,
         )
         self._service = {"X-Service-Key": settings.bot_service_key.get_secret_value()}
 

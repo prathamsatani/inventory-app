@@ -1,88 +1,105 @@
-# Deployment runbook (Solution Design v0.2, section 13)
+# Deployment runbook (AWS Lambda + DynamoDB, `template.yaml`)
 
-## 1. Local development with a tunnel (M9 default)
+Layout: CloudFront (`https://<id>.cloudfront.net`, free TLS) serves the console
+(Next.js on Lambda) and sends `/api/*` to the API Lambda with a secret
+`X-Origin-Verify` header; `/api/v1/internal/*` is blocked at CloudFront. The bot
+webhook has its own Function URL, which Meta calls directly. Inbound messages go
+through an SQS FIFO queue (one group per phone); notifications are delivered by a
+dispatcher Lambda triggered by the table stream and a 1-minute schedule.
 
-Postgres is the local EDB install (or `docker compose up -d db`).
+## 1. Local development
 
 ```sh
+docker compose up -d dynamodb                       # DynamoDB Local on :8001
+export DYNAMODB_ENDPOINT=http://localhost:8001 AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x AWS_DEFAULT_REGION=us-east-1
+
 # Backend, with the same BOT_SERVICE_KEY as bot/.env (never echo it)
 cd backend
 export BOT_SERVICE_KEY="$(grep '^BOT_SERVICE_KEY=' ../bot/.env | cut -d= -f2-)"
-uv run alembic upgrade head && uv run fastapi dev main.py          # :8000
+uv run python -m src.cli init                       # tables + roles; seed-demo for demo data
+uv run fastapi dev main.py                          # :8000
 
-# Bot
-cd bot && uv sync && uv run alembic upgrade head
+# Bot (leave ORIGIN_VERIFY empty locally unless the backend has it set)
+cd bot && uv run python -c "from src.store import Store; Store().create_table()"
 uv run uvicorn main:app --port 8100
 
 # Public HTTPS address for Meta's webhook
-cloudflared tunnel --url http://localhost:8100   # prints https://<random>.trycloudflare.com
+cloudflared tunnel --url http://localhost:8100      # prints https://<random>.trycloudflare.com
 ```
 
-In the Meta app: WhatsApp → Configuration → Webhook → callback URL
-`https://<tunnel>/wa/webhook`, verify token = `WA_VERIFY_TOKEN` from bot/.env, then
-subscribe to the **messages** field. A quick tunnel's URL changes on every start;
-update the callback URL each time (a named Cloudflare tunnel keeps it fixed).
+Meta app: WhatsApp → Configuration → Webhook → callback `https://<tunnel>/wa/webhook`,
+verify token = `WA_VERIFY_TOKEN`, subscribe to **messages**. A quick tunnel's URL
+changes on every start.
 
-The first Superadmin needs a phone number to use the bot:
-`uv run python -m src.cli create-superadmin --email … --fname … --lname … --phone +1…`
-(or set it on an existing user with `PATCH /users/{id}`).
+## 2. Deploy to AWS
 
-## 2. Production on one VM
-
-Requirements: a small Linux VM (1 vCPU / 2 GB is plenty), Docker Engine with the
-compose plugin, ports 80 and 443 open, and a DNS record for `DOMAIN` pointing at it.
+Needs the AWS CLI (logged in), the SAM CLI, uv and Node 22. Everything stays inside
+the always-free tiers at household scale; the stack adds a $1 budget alert.
 
 ```sh
-git clone … /opt/inventory-app && cd /opt/inventory-app
-cp deploy/.env.example deploy/.env     # fill in; chmod 600
-cp bot/.env.example bot/.env           # fill in WhatsApp/Gemini; chmod 600
-docker compose -f docker-compose.prod.yml --env-file deploy/.env up -d --build
-docker compose -f docker-compose.prod.yml --env-file deploy/.env exec api \
-  python -m src.cli create-superadmin --email … --fname … --lname … --phone +1…
-crontab deploy/crontab.example          # adjust paths first
+deploy/build.sh                    # assembles .build/{api,bot,console}
+sam build
+sam deploy --guided                # first time; answers go to samconfig.toml (git-ignored)
 ```
 
-- Caddy gets the certificate by itself (ports 80/443 must be reachable).
-- Routes: `/wa/*` → bot, `/api/v1/internal/*` → 404, `/api/*` → API, rest → console.
-- Database roles (`deploy/postgres/init-roles.sh`, first start only): `api` owns the
-  database and schema public, `bot_app` owns schema bot only.
-- Both api and bot run their migrations when they start.
-- Update: `git pull && docker compose … up -d --build`.
-- Webhook URL in Meta: `https://<DOMAIN>/wa/webhook`.
+Parameters: secrets are `NoEcho` (generate `JwtSecret`, `BotServiceKey`,
+`OriginVerify` with `openssl rand -hex 32`); `WA_*` from the Meta app; `AlertEmail`
+for the budget and dead-letter alarms (confirm the SNS email). Leave `PublicUrl`
+empty the first time.
 
-## 3. Backups and restore
+Then:
 
-`deploy/backup.sh` (cron, 02:30) writes `pg_dump --format=custom` of the whole
-database (public and bot) to `/var/backups/inventory`, keeping 14 days. Copy that
-folder off the VM too.
+1. **Second deploy:** copy the `ConsoleUrl` output into `PublicUrl` and run
+   `sam deploy` again (the API needs its public origin for CORS and links, and
+   CloudFront's name is only known after the first deploy).
+2. **Roles and the first Superadmin**, from your laptop with AWS credentials
+   (`init` only seeds; it never creates tables on AWS):
+   ```sh
+   cd backend
+   export APP_TABLE=<AppTableName output> AUDIT_TABLE=<AuditTableName output> APP_ENV=production
+   uv run python -m src.cli init
+   uv run python -m src.cli create-superadmin --email … --fname … --lname … --phone +1…
+   ```
+3. **Meta webhook:** callback URL = the `WebhookUrl` output, verify token =
+   `WaVerifyToken`, subscribe to **messages**.
+4. Check: the console loads at `ConsoleUrl`; `ConsoleUrl/api/v1/internal/identify`
+   returns 404; `ApiFunctionUrl` without the origin header returns 403.
 
-Restore into a fresh stack:
+Updates: `deploy/build.sh && sam build && sam deploy`.
 
-```sh
-docker compose -f docker-compose.prod.yml --env-file deploy/.env up -d db
-docker compose … exec -T db pg_restore -U postgres -d inventory --clean --if-exists \
-  < /var/backups/inventory/inventory-<stamp>.dump
-docker compose … up -d
-```
+The Lambda Web Adapter layer version is the `WebAdapterLayerVersion` parameter;
+check the latest at github.com/awslabs/aws-lambda-web-adapter before the first
+deploy.
 
-Test a restore once after the first deployment, and after any schema change.
+## 3. Backups
+
+Tables use `DeletionPolicy: Retain`, so deleting the stack keeps the data.
+Point-in-time recovery is **off**: it is billed per GB stored (cents a month at this
+size, not $0). To turn it on, add
+`PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}` to `AppTable`
+and `AuditTable`. Free alternative: an on-demand backup from the DynamoDB console
+before risky changes (also billed per GB while kept).
 
 ## 4. Monitoring
 
-- `GET /healthz` on api (:8000) and bot (:8100), inside the compose network
-  (compose health checks use them).
-- Alert if the oldest unprocessed inbound message is older than 2 minutes:
-  `SELECT min(received_at) FROM bot.inbound_messages WHERE processed_at IS NULL`.
-- Alert if notifications stay `pending` longer than 5 minutes:
-  `SELECT min(created_at) FROM notifications WHERE channel_status = 'pending'`.
+- CloudWatch alarm on the inbound dead-letter queue (messages that failed 5 times)
+  → `AlertEmail`.
+- Budget alert at $1 → `AlertEmail`.
+- Logs: CloudWatch Logs, one group per function (`sam logs -n ApiFunction --tail`).
+- Billing → Free Tier usage: check after the first week of real use.
 
 ## 5. Meta setup checklist (design 13.4)
 
-- [ ] Meta Business account verified; WhatsApp Business account; payment method.
+- [ ] Meta business portfolio (free; an individual can create one) with a WhatsApp
+      Business account and a payment method. **Business Verification is not needed**
+      (decision of 2026-12-03): unverified portfolios get the live API with about 250
+      business-initiated recipients per 24 h and up to 2 numbers, enough for the
+      household. Trade-off: no verified badge, and the display name may stay
+      unapproved.
 - [ ] Developer app with the WhatsApp product. For development: the free test number
       and up to 5 registered recipient numbers.
-- [ ] Production: a dedicated phone number with an approved display name that
-      says it is the household's ordering assistant.
+- [ ] Production: a dedicated phone number with a display name (approval may need
+      verification) that says it is the household's ordering assistant.
 - [ ] System user with a permanent token (`whatsapp_business_messaging`,
       `whatsapp_business_management`) → `WA_ACCESS_TOKEN` (the API Setup token
       expires after 24 hours).

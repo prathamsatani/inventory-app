@@ -1,0 +1,411 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Household inventory app on AWS free-tier services: API, bot and console on Lambda,
+  data in DynamoDB, inbound WhatsApp messages on SQS FIFO, one CloudFront URL.
+  Build with deploy/build.sh, then `sam build && sam deploy` (deploy/README.md).
+
+Parameters:
+  PublicUrl:
+    Type: String
+    Default: ""
+    Description: >
+      The console's public URL (https://<id>.cloudfront.net, or your own domain).
+      Empty on the very first deploy; set it from the ConsoleUrl output and deploy
+      again (the API checks browser Origin headers against it).
+  JwtSecret: {Type: String, NoEcho: true, MinLength: 32}
+  BotServiceKey: {Type: String, NoEcho: true, MinLength: 32}
+  OriginVerify:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Secret header CloudFront (and the bot) send; the API refuses requests without it.
+  WaPhoneNumberId: {Type: String}
+  WaBusinessAccountId: {Type: String, Default: ""}
+  WaAppSecret: {Type: String, NoEcho: true}
+  WaAccessToken: {Type: String, NoEcho: true}
+  WaVerifyToken: {Type: String, NoEcho: true}
+  GeminiApiKey: {Type: String, NoEcho: true, Default: ""}
+  HouseholdTimezone: {Type: String, Default: UTC}
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Gets the $1 budget alert and the dead-letter alarm. Empty = no alerts.
+  WebAdapterLayerVersion:
+    Type: Number
+    Default: 25
+    Description: >
+      Version of AWS Lambda Web Adapter's LambdaAdapterLayerArm64 layer; check the
+      latest at github.com/awslabs/aws-lambda-web-adapter.
+
+Conditions:
+  HasPublicUrl: !Not [!Equals [!Ref PublicUrl, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Globals:
+  Function:
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 30
+
+Resources:
+  # --- data ----------------------------------------------------------------------
+  # Keys and indexes must match backend/src/db.py create_tables() and
+  # bot/src/store.py create_table().
+
+  AppTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-app
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: outbox_pk, AttributeType: S}
+        - {AttributeName: wa_message_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: outbox
+          KeySchema:
+            - {AttributeName: outbox_pk, KeyType: HASH}
+            - {AttributeName: sk, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+        - IndexName: by_wa_id
+          KeySchema:
+            - {AttributeName: wa_message_id, KeyType: HASH}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      StreamSpecification: {StreamViewType: KEYS_ONLY}  # wakes the dispatcher
+
+  AuditTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-audit
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+
+  BotTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AWS::StackName}-bot
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  InboundQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      VisibilityTimeout: 60  # > the processor's timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt InboundDeadLetters.Arn
+        maxReceiveCount: 5  # backend down for a few minutes: retried, not lost
+
+  InboundDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600  # 14 days to look at what failed
+
+  # --- API (backend/) ------------------------------------------------------------
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/api/
+      Runtime: python3.12
+      Handler: run.sh  # Lambda Web Adapter runs uvicorn
+      Layers:  # Lambda Web Adapter: runs the web server from run.sh
+        - !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:${WebAdapterLayerVersion}
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          PORT: "8000"
+          APP_ENV: production
+          APP_TABLE: !Ref AppTable
+          AUDIT_TABLE: !Ref AuditTable
+          JWT_SECRET: !Ref JwtSecret
+          BOT_SERVICE_KEY: !Ref BotServiceKey
+          ORIGIN_VERIFY: !Ref OriginVerify
+          FRONTEND_URL: !If [HasPublicUrl, !Ref PublicUrl, "http://localhost:3000"]
+      FunctionUrlConfig: {AuthType: NONE}  # guarded by ORIGIN_VERIFY in main.py
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref AppTable}
+        - Statement:  # append-only audit log (was a Postgres trigger)
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Query, dynamodb:DescribeTable]
+              Resource: !GetAtt AuditTable.Arn
+
+  MaintenanceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/api/
+      Runtime: python3.12
+      Handler: src.cli.maintenance_handler
+      Environment:
+        Variables:
+          APP_ENV: production
+          APP_TABLE: !Ref AppTable
+          AUDIT_TABLE: !Ref AuditTable
+          JWT_SECRET: !Ref JwtSecret
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref AppTable}
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Query]
+              Resource: !GetAtt AuditTable.Arn
+      Events:
+        Daily:
+          Type: ScheduleV2
+          Properties: {ScheduleExpression: "cron(30 2 * * ? *)"}
+
+  # --- bot (bot/) ----------------------------------------------------------------
+  # The bot's roles reach its own table and the queue, never the app tables; it
+  # talks to the API over HTTPS like before.
+
+  BotWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/bot/
+      Runtime: python3.12
+      Handler: run.sh
+      Timeout: 10
+      Layers:  # Lambda Web Adapter: runs the web server from run.sh
+        - !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:${WebAdapterLayerVersion}
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          PORT: "8100"
+          RUN_WORKERS: "false"
+          INBOUND_QUEUE_URL: !Ref InboundQueue
+          APP_ENV: production
+          BOT_TABLE: !Ref BotTable
+          API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl
+          BOT_SERVICE_KEY: !Ref BotServiceKey
+          ORIGIN_VERIFY: !Ref OriginVerify
+          WA_PHONE_NUMBER_ID: !Ref WaPhoneNumberId
+          WA_BUSINESS_ACCOUNT_ID: !Ref WaBusinessAccountId
+          WA_APP_SECRET: !Ref WaAppSecret
+          WA_ACCESS_TOKEN: !Ref WaAccessToken
+          WA_VERIFY_TOKEN: !Ref WaVerifyToken
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          HOUSEHOLD_TIMEZONE: !Ref HouseholdTimezone
+      FunctionUrlConfig: {AuthType: NONE}  # Meta signs every POST (NFR-SEC-9)
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref BotTable}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt InboundQueue.QueueName}
+
+  BotProcessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/bot/
+      Runtime: python3.12
+      Handler: src.lambdas.process
+      Environment:
+        Variables:
+          APP_ENV: production
+          BOT_TABLE: !Ref BotTable
+          API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl
+          BOT_SERVICE_KEY: !Ref BotServiceKey
+          ORIGIN_VERIFY: !Ref OriginVerify
+          WA_PHONE_NUMBER_ID: !Ref WaPhoneNumberId
+          WA_BUSINESS_ACCOUNT_ID: !Ref WaBusinessAccountId
+          WA_APP_SECRET: !Ref WaAppSecret
+          WA_ACCESS_TOKEN: !Ref WaAccessToken
+          WA_VERIFY_TOKEN: !Ref WaVerifyToken
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          HOUSEHOLD_TIMEZONE: !Ref HouseholdTimezone
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref BotTable}
+      Events:
+        Inbound:
+          Type: SQS
+          Properties: {Queue: !GetAtt InboundQueue.Arn, BatchSize: 1}
+
+  BotDispatchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/bot/
+      Runtime: python3.12
+      Handler: src.lambdas.dispatch
+      ReservedConcurrentExecutions: 1  # one dispatcher at a time is plenty
+      Environment:
+        Variables:
+          APP_ENV: production
+          BOT_TABLE: !Ref BotTable
+          API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl
+          BOT_SERVICE_KEY: !Ref BotServiceKey
+          ORIGIN_VERIFY: !Ref OriginVerify
+          WA_PHONE_NUMBER_ID: !Ref WaPhoneNumberId
+          WA_BUSINESS_ACCOUNT_ID: !Ref WaBusinessAccountId
+          WA_APP_SECRET: !Ref WaAppSecret
+          WA_ACCESS_TOKEN: !Ref WaAccessToken
+          WA_VERIFY_TOKEN: !Ref WaVerifyToken
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          HOUSEHOLD_TIMEZONE: !Ref HouseholdTimezone
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref BotTable}
+      Events:
+        NewNotification:  # KEYS_ONLY stream: only says "something changed"
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt AppTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 1
+            MaximumRetryAttempts: 2
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"pk": {"S": [{"prefix": "NOTIF#"}]}}}}'
+        Sweep:  # retries and expired leases
+          Type: ScheduleV2
+          Properties: {ScheduleExpression: "rate(1 minute)"}
+
+  # --- console (frontend/, Next.js standalone) -----------------------------------
+
+  ConsoleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/console/
+      Runtime: nodejs22.x
+      Handler: run.sh
+      MemorySize: 1024
+      Layers:  # Lambda Web Adapter: runs the web server from run.sh
+        - !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:${WebAdapterLayerVersion}
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          PORT: "3000"
+          API_ORIGIN: !GetAtt ApiFunctionUrl.FunctionUrl  # server-side fetches
+          ORIGIN_VERIFY: !Ref OriginVerify
+      FunctionUrlConfig: {AuthType: NONE}
+
+  # --- one public URL ------------------------------------------------------------
+
+  BlockInternal:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${AWS::StackName}-block-internal
+      AutoPublish: true
+      FunctionConfig: {Comment: "404 for /api/v1/internal/*", Runtime: cloudfront-js-2.0}
+      FunctionCode: |
+        function handler(event) {
+          if (event.request.uri.startsWith('/api/v1/internal')) {
+            return { statusCode: 404, statusDescription: 'Not Found' };
+          }
+          return event.request;
+        }
+
+  ApiOriginRequests:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub ${AWS::StackName}-api
+        CookiesConfig: {CookieBehavior: all}
+        QueryStringsConfig: {QueryStringBehavior: all}
+        HeadersConfig:  # never Host: a Function URL only answers to its own name
+          HeaderBehavior: whitelist
+          Headers:
+            [Accept, Content-Type, Origin, Referer, If-None-Match, CloudFront-Viewer-Address]
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: console
+            DomainName: !Select [2, !Split ["/", !GetAtt ConsoleFunctionUrl.FunctionUrl]]
+            CustomOriginConfig: {OriginProtocolPolicy: https-only}
+          - Id: api
+            DomainName: !Select [2, !Split ["/", !GetAtt ApiFunctionUrl.FunctionUrl]]
+            CustomOriginConfig: {OriginProtocolPolicy: https-only}
+            OriginCustomHeaders:
+              - {HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginVerify}
+        DefaultCacheBehavior:
+          TargetOriginId: console
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # Managed-CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader
+        CacheBehaviors:
+          - PathPattern: /_next/static/*  # hashed file names: cache forever
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: !Ref ApiOriginRequests
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt BlockInternal.FunctionMetadata.FunctionARN
+
+  # --- alerts --------------------------------------------------------------------
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Condition: HasAlertEmail
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: 1, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlertEmail
+    Properties:
+      AlarmDescription: An inbound WhatsApp message failed 5 times (backend down?).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt InboundDeadLetters.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  ConsoleUrl:
+    Description: Open this; pass it as PublicUrl on the next deploy.
+    Value: !Sub https://${Distribution.DomainName}
+  WebhookUrl:
+    Description: Meta callback URL (WhatsApp -> Configuration -> Webhook).
+    Value: !Sub ${BotWebhookFunctionUrl.FunctionUrl}wa/webhook
+  AppTableName:
+    Description: APP_TABLE for running src.cli from a laptop (README section 2).
+    Value: !Ref AppTable
+  AuditTableName:
+    Value: !Ref AuditTable
+  ApiFunctionUrl:
+    Description: Direct API URL (refuses requests without X-Origin-Verify).
+    Value: !GetAtt ApiFunctionUrl.FunctionUrl
