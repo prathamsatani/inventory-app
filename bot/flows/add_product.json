@@ -1,0 +1,30 @@
+{
+  "version": "7.1",
+  "screens": [
+    {
+      "id": "PRODUCT",
+      "title": "Add a product",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "vendors": {
+          "type": "array",
+          "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}}},
+          "__example__": [{"id": "1", "title": "Costco"}]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {"type": "TextInput", "name": "name", "label": "Product name", "input-type": "text", "required": true, "max-chars": 150},
+          {"type": "Dropdown", "name": "vendor_id", "label": "Shop", "required": true, "data-source": "${data.vendors}"},
+          {"type": "TextInput", "name": "price", "label": "Price", "input-type": "number", "required": true},
+          {"type": "TextInput", "name": "url", "label": "Link", "input-type": "text", "required": false, "max-chars": 2048},
+          {"type": "TextInput", "name": "sku", "label": "SKU", "input-type": "text", "required": false, "max-chars": 64},
+          {"type": "TextBody", "text": "New shop? Add it in the web console first."},
+          {"type": "Footer", "label": "Add to catalog", "on-click-action": {"name": "complete", "payload": {"name": "${form.name}", "vendor_id": "${form.vendor_id}", "price": "${form.price}", "url": "${form.url}", "sku": "${form.sku}"}}}
+        ]
+      }
+    }
+  ]
+}

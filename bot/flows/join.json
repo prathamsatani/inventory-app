@@ -1,0 +1,25 @@
+{
+  "version": "7.1",
+  "screens": [
+    {
+      "id": "JOIN",
+      "title": "Join the household",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "fname": {"type": "string", "__example__": "Priya"},
+        "lname": {"type": "string", "__example__": "Shah"}
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {"type": "TextInput", "name": "fname", "label": "First name", "input-type": "text", "required": true, "max-chars": 50, "init-value": "${data.fname}"},
+          {"type": "TextInput", "name": "lname", "label": "Last name", "input-type": "text", "required": true, "max-chars": 50, "init-value": "${data.lname}"},
+          {"type": "TextBody", "text": "Your messages and photos are processed by WhatsApp (Meta) and Google's AI. Google may use them to improve its AI, and people at Google may read them, so please don't send private details or photos of people or documents."},
+          {"type": "OptIn", "name": "agree", "label": "I'm 18 or older and I've read the note above.", "required": true},
+          {"type": "Footer", "label": "Ask to join", "on-click-action": {"name": "complete", "payload": {"fname": "${form.fname}", "lname": "${form.lname}", "agree": "${form.agree}"}}}
+        ]
+      }
+    }
+  ]
+}

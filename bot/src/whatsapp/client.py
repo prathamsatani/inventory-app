@@ -68,6 +68,10 @@ class WhatsApp(Protocol):
         self, phone: str, name: str, params: list[str], payloads: list[str]
     ) -> str: ...
 
+    async def send_flow(
+        self, phone: str, body: str, cta: str, name: str, screen: str, data: dict
+    ) -> str: ...
+
 
 def _to(phone: str) -> str:
     return phone.removeprefix("+")
@@ -136,6 +140,37 @@ def list_payload(phone: str, body: str, button: str, rows: list[Row]) -> dict:
                         ]
                     }
                 ],
+            },
+        },
+    }
+
+
+def flow_payload(
+    phone: str, body: str, cta: str, name: str, screen: str, data: dict
+) -> dict:
+    """A published Flow (src/forms.py), sent by name; the reply's flow_token is the
+    name too."""
+    action_payload: dict = {"screen": screen}
+    if data:
+        action_payload["data"] = data
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": _to(phone),
+        "type": "interactive",
+        "interactive": {
+            "type": "flow",
+            "body": {"text": body[:BODY_MAX]},
+            "action": {
+                "name": "flow",
+                "parameters": {
+                    "flow_message_version": "3",
+                    "flow_name": name,
+                    "flow_token": name,
+                    "flow_cta": cta[:30],
+                    "flow_action": "navigate",
+                    "flow_action_payload": action_payload,
+                },
             },
         },
     }
@@ -251,6 +286,11 @@ class CloudWhatsApp:
         return await self._send(
             template_payload(phone, name, LANGUAGE, params, payloads)
         )
+
+    async def send_flow(
+        self, phone: str, body: str, cta: str, name: str, screen: str, data: dict
+    ) -> str:
+        return await self._send(flow_payload(phone, body, cta, name, screen, data))
 
     async def download_media(self, media_id: str) -> tuple[bytes, str]:
         """A photo the user sent: look up its URL, then fetch it with our token. Kept
