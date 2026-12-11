@@ -71,30 +71,67 @@ def parse(raw: str) -> tuple[str, dict[str, Any]]:
     return name, {k: v for k, v in answers.items() if v not in (None, "")}
 
 
+def _flow(method: str, path: str, **kw) -> dict:
+    """Graph API call on a Flow itself (not under the WABA)."""
+    import httpx
+
+    from src.config import Settings
+
+    s = Settings()
+    token = s.wa_access_token.get_secret_value()
+    r = httpx.request(
+        method,
+        f"{s.wa_graph_base}/{s.wa_graph_version}/{path}",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+        **kw,
+    )
+    return r.json()
+
+
+def _outcome(r: dict) -> str:
+    errors = r.get("validation_errors") or r.get("error")
+    return json.dumps(errors)[:500] if errors else "PUBLISHED"
+
+
 def main(argv: list[str]) -> None:
     from src.whatsapp.templates import _graph
 
     cmd = argv[0] if argv else "status"
     existing = {
-        f["name"]: f.get("status")
+        f["name"]: f
         for f in _graph("GET", "flows?fields=name,status&limit=100").get("data", [])
     }
     for name, f in FORMS.items():
-        if cmd == "publish" and name not in existing:
-            r = _graph(
-                "POST",
-                "flows",
-                {
-                    "name": name,
-                    "categories": [f.category],
-                    "flow_json": (FLOWS / f"{name}.json").read_text(),
-                    "publish": True,
-                },
+        flow_json = (FLOWS / f"{name}.json").read_text()
+        old = existing.get(name)
+        if cmd == "publish" and old is None:
+            status = _outcome(
+                _graph(
+                    "POST",
+                    "flows",
+                    {
+                        "name": name,
+                        "categories": [f.category],
+                        "flow_json": flow_json,
+                        "publish": True,
+                    },
+                )
             )
-            errors = r.get("validation_errors") or r.get("error")
-            status = json.dumps(errors)[:500] if errors else "PUBLISHED"
+        elif cmd == "publish" and old.get("status") == "DRAFT":
+            # A draft (an earlier publish was refused): upload this JSON, publish it.
+            up = _flow(
+                "POST",
+                f"{old['id']}/assets",
+                data={"name": "flow.json", "asset_type": "FLOW_JSON"},
+                files={"file": ("flow.json", flow_json, "application/json")},
+            )
+            status = (
+                _outcome(up) if up.get("validation_errors") or up.get("error") else ""
+            )
+            status = status or _outcome(_flow("POST", f"{old['id']}/publish"))
         else:
-            status = existing.get(name, "not published")
+            status = old.get("status") if old else "not published"
         print(f"{name:14} {status}")
     # A published Flow can't be edited: to change one, deprecate it in WhatsApp
     # Manager, rename it there, and publish again.
