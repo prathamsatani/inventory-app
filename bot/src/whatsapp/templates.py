@@ -76,9 +76,9 @@ TEMPLATES = (
         ("member.join_requested",),
     ),
     Template(
-        "join_approved",
-        "Welcome, {{1}}! You can now add things to the shared cart. "
-        "Say “help” to see how.",
+        "member_approved",
+        "Your request to join the household ordering chat was approved, {{1}}. "
+        "You can now add items to the shared cart.",
         ("Priya",),
         types=("member.approved",),
     ),
