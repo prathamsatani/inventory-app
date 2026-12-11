@@ -87,6 +87,13 @@ TEMPLATES = (
         "Your request to join wasn't approved. Please talk to a household Admin.",
         types=("member.denied",),
     ),
+    Template(
+        "vendor_unowned",
+        "The shop {{1}} has no owner ({{2}}). "
+        "Give it to an Admin so members can order from it.",
+        ("Costco", "a member asked for one of its products"),
+        types=("vendor.unowned",),
+    ),
 )
 
 BY_TYPE = {t: tpl for tpl in TEMPLATES for t in tpl.types}
@@ -124,6 +131,7 @@ def parameters(item: dict[str, Any], currency: str) -> list[str] | None:
         "member.join_requested": [d.get("name"), d.get("phone")],
         "member.approved": [fname],
         "member.denied": [],
+        "vendor.unowned": [d.get("vendor"), d.get("why")],
     }.get(kind)
     if values is None or any(v in (None, "") for v in values):
         return None
