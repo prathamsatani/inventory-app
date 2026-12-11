@@ -9,7 +9,7 @@ export function fieldErrors(e: unknown): Record<string, string> {
 
 type Common = { label: string; error?: string; hint?: string };
 const control =
-  "block w-full rounded-md border border-border bg-background px-3 py-2 text-sm aria-[invalid=true]:border-danger";
+  "block min-h-11 w-full rounded-[10px] border border-border bg-surface px-3 py-2 text-base shadow-card transition-colors placeholder:text-muted/70 focus:border-primary focus:outline-none focus:ring-3 focus:ring-primary/15 aria-[invalid=true]:border-danger sm:min-h-10 sm:text-sm";
 
 function Wrap({ id, label, error, hint, children }: Common & { id: string; children: React.ReactNode }) {
   return (
@@ -67,7 +67,7 @@ export function Textarea({ label, error, hint, className = "", ...p }: Common & 
 /** Form-level error banner (non-field errors). */
 export function FormError({ message }: { message?: string | null }) {
   return message ? (
-    <p role="alert" className="rounded-md border border-danger px-3 py-2 text-sm text-danger">
+    <p role="alert" className="rounded-[10px] border border-danger/25 bg-danger-soft px-3 py-2 text-sm text-danger">
       {message}
     </p>
   ) : null;

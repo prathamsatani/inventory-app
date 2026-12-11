@@ -24,7 +24,7 @@ export default function ForgotPasswordPage() {
         if (await run(() => api.post("/auth/password-reset/request", { email }))) setSent(true);
       }}
     >
-      <h2 className="text-lg font-semibold">Reset your password</h2>
+      <h2 className="font-serif text-xl">Reset your password</h2>
       <FormError message={error} />
       <Input label="Email" name="email" type="email" autoComplete="email" required error={fields.email} />
       <Button type="submit" disabled={busy} className="w-full">

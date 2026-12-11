@@ -12,7 +12,7 @@ type Params = Record<string, string | number | undefined>;
 
 const axis = { tick: { fill: "var(--muted)", fontSize: 12 }, stroke: "var(--border)" };
 const tip = {
-  contentStyle: { background: "var(--background)", border: "1px solid var(--border)", color: "var(--foreground)" },
+  contentStyle: { background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 10, boxShadow: "var(--shadow-pop)", color: "var(--foreground)", fontSize: 13 },
   labelStyle: { color: "var(--foreground)" },
 };
 const num = (v: string) => Number(v); // chart plotting only; displayed values come from the API strings
@@ -38,7 +38,7 @@ function Panel<T extends { items: unknown[] }>({
 }) {
   const { data, error, isLoading, mutate } = useApi<T>(`/analytics/${path}${qs(params)}`);
   return (
-    <section aria-labelledby={`${id}-h`} className="space-y-3 rounded-lg border border-border p-3 sm:p-4">
+    <section aria-labelledby={`${id}-h`} className="space-y-3 rounded-xl border border-border bg-surface p-4 shadow-card sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 id={`${id}-h`} className="text-lg font-semibold">
           {title}
@@ -114,7 +114,7 @@ function Trends({ range }: { range: Params }) {
         <Figure
           label={`Line chart of spend and quantity per ${bucket}`}
           table={
-            <Table caption="Trends">
+            <Table flat caption="Trends">
               <thead>
                 <tr>
                   <Th>{bucket === "month" ? "Month" : "Cart"}</Th>
@@ -139,7 +139,7 @@ function Trends({ range }: { range: Params }) {
           }
         >
           <LineChart data={d.items.map((r) => ({ label: r.label, spend: num(r.spend), quantity: r.quantity }))}>
-            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+            <CartesianGrid stroke="var(--border)" vertical={false} />
             <XAxis dataKey="label" {...axis} />
             <YAxis yAxisId="spend" {...axis} />
             <YAxis yAxisId="qty" orientation="right" {...axis} />
@@ -168,7 +168,7 @@ function TopProducts({ range }: { range: Params }) {
         <Figure
           label={`Bar chart of top products by ${by}`}
           table={
-            <Table caption="Top products">
+            <Table flat caption="Top products">
               <thead>
                 <tr>
                   <Th>Product</Th>
@@ -189,11 +189,11 @@ function TopProducts({ range }: { range: Params }) {
           }
         >
           <BarChart data={d.items.map((r) => ({ name: r.product_name, value: by === "spend" ? num(r.spend) : r.quantity }))} layout="vertical" margin={{ left: 16 }}>
-            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+            <CartesianGrid stroke="var(--border)" vertical={false} />
             <XAxis type="number" {...axis} />
             <YAxis type="category" dataKey="name" width={110} {...axis} />
-            <Tooltip {...tip} cursor={{ fill: "var(--border)", opacity: 0.4 }} formatter={(v) => (by === "spend" ? formatMoney(String(v)) : String(v))} />
-            <Bar dataKey="value" name={by === "spend" ? "Spend" : "Quantity"} fill="var(--primary)" />
+            <Tooltip {...tip} cursor={{ fill: "var(--surface-2)" }} formatter={(v) => (by === "spend" ? formatMoney(String(v)) : String(v))} />
+            <Bar dataKey="value" name={by === "spend" ? "Spend" : "Quantity"} fill="var(--primary)" radius={[6, 6, 0, 0]} />
           </BarChart>
         </Figure>
       )}
@@ -208,7 +208,7 @@ function Vendors({ range }: { range: Params }) {
         <Figure
           label="Bar chart of spend by vendor"
           table={
-            <Table caption="Spend by vendor">
+            <Table flat caption="Spend by vendor">
               <thead>
                 <tr>
                   <Th>Vendor</Th>
@@ -229,11 +229,11 @@ function Vendors({ range }: { range: Params }) {
           }
         >
           <BarChart data={d.items.map((r) => ({ name: r.vendor_name, spend: num(r.spend) }))}>
-            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+            <CartesianGrid stroke="var(--border)" vertical={false} />
             <XAxis dataKey="name" {...axis} />
             <YAxis {...axis} />
-            <Tooltip {...tip} cursor={{ fill: "var(--border)", opacity: 0.4 }} formatter={(v) => formatMoney(String(v))} />
-            <Bar dataKey="spend" name="Spend" fill="var(--primary)" />
+            <Tooltip {...tip} cursor={{ fill: "var(--surface-2)" }} formatter={(v) => formatMoney(String(v))} />
+            <Bar dataKey="spend" name="Spend" fill="var(--primary)" radius={[6, 6, 0, 0]} />
           </BarChart>
         </Figure>
       )}
@@ -273,7 +273,7 @@ function Basket({ range }: { range: Params }) {
       }
     >
       {(d) => (
-        <Table caption="Market basket associations">
+        <Table flat caption="Market basket associations">
           <thead>
             <tr>
               <Th>A → B</Th>
@@ -307,7 +307,7 @@ function Owners({ range }: { range: Params }) {
         <Figure
           label="Bar chart of spend by cart owner"
           table={
-            <Table caption="Spend by cart owner">
+            <Table flat caption="Spend by cart owner">
               <thead>
                 <tr>
                   <Th>Owner</Th>
@@ -330,11 +330,11 @@ function Owners({ range }: { range: Params }) {
           }
         >
           <BarChart data={d.items.map((r) => ({ name: r.owner.name, spend: num(r.spend) }))}>
-            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+            <CartesianGrid stroke="var(--border)" vertical={false} />
             <XAxis dataKey="name" {...axis} />
             <YAxis {...axis} />
-            <Tooltip {...tip} cursor={{ fill: "var(--border)", opacity: 0.4 }} formatter={(v) => formatMoney(String(v))} />
-            <Bar dataKey="spend" name="Spend" fill="var(--primary)" />
+            <Tooltip {...tip} cursor={{ fill: "var(--surface-2)" }} formatter={(v) => formatMoney(String(v))} />
+            <Bar dataKey="spend" name="Spend" fill="var(--primary)" radius={[6, 6, 0, 0]} />
           </BarChart>
         </Figure>
       )}
@@ -346,7 +346,7 @@ function Participation({ range }: { range: Params }) {
   return (
     <Panel<{ items: ParticipationRow[] }> id="part" title="Participation" path="participation" params={range}>
       {(d) => (
-        <Table caption="Participation by user">
+        <Table flat caption="Participation by user">
           <thead>
             <tr>
               <Th>User</Th>
@@ -394,7 +394,7 @@ export function Analytics() {
   const vendors = useApi<Page<Vendor>>("/vendors?limit=200");
   return (
     <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Analytics</h1>
+      <h1 className="text-2xl md:text-3xl">Analytics</h1>
       <p className="text-sm text-muted">Based on ordered carts only.</p>
       <form
         className="grid gap-3 sm:grid-cols-4 sm:items-end"

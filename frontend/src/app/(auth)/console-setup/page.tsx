@@ -25,7 +25,7 @@ function SetupForm() {
         }
       }}
     >
-      <h2 className="text-lg font-semibold">Set up console sign-in</h2>
+      <h2 className="font-serif text-xl">Set up console sign-in</h2>
       <p className="text-sm text-muted">Choose the email and password you will use to sign in here.</p>
       <FormError message={error ?? fields.token ?? null} />
       <Input label="Email" name="email" type="email" autoComplete="email" required error={fields.email} />

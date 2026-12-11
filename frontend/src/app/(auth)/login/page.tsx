@@ -25,7 +25,7 @@ function LoginForm() {
         }
       }}
     >
-      <h2 className="text-lg font-semibold">Sign in</h2>
+      <h2 className="font-serif text-xl">Sign in</h2>
       <FormError message={error} />
       <Input label="Email" name="email" type="email" autoComplete="email" required error={fields.email} />
       <Input label="Password" name="password" type="password" autoComplete="current-password" required error={fields.password} />
@@ -43,7 +43,7 @@ function LoginForm() {
 function UseWhatsApp() {
   return (
     <div className="space-y-3">
-      <h2 className="text-lg font-semibold">Please use WhatsApp</h2>
+      <h2 className="font-serif text-xl">Please use WhatsApp</h2>
       <p>The console is for Admins. To add things to the shared cart, message the household WhatsApp number.</p>
       <Button className="w-full" onClick={() => location.reload()}>
         Sign in as someone else

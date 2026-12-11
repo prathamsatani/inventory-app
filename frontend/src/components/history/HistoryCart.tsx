@@ -26,7 +26,7 @@ export function HistoryCart({ cartId }: { cartId: string }) {
       </Link>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h1 className="text-2xl font-bold">{cart.title ?? `Cart #${cart.id}`}</h1>
+          <h1 className="text-2xl md:text-3xl">{cart.title ?? `Cart #${cart.id}`}</h1>
           <p className="text-sm text-muted">
             {cart.status === "ordered"
               ? `Ordered ${formatDateTime(cart.ordered_at)}${cart.ordered_by ? ` by ${cart.ordered_by.name}` : ""}`

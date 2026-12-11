@@ -15,7 +15,7 @@ export function UsersList() {
   const { data, error, isLoading, mutate } = useApi<Page<UserAdmin>>(`/users${qs({ ...applied, limit: PAGE_SIZE, offset })}`);
   return (
     <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Users</h1>
+      <h1 className="text-2xl md:text-3xl">Users</h1>
       <form
         className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end"
         role="search"
@@ -54,7 +54,7 @@ export function UsersList() {
         <EmptyState title="No users match" />
       ) : (
         <>
-          <Table caption="Users">
+          <Table stack caption="Users">
             <thead>
               <tr>
                 <Th>Name</Th>

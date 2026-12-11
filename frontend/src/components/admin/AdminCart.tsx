@@ -79,7 +79,7 @@ export function AdminCart() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold">Cart management</h1>
+      <h1 className="text-2xl md:text-3xl">Cart management</h1>
       {can("request:resolve") && (
         <Tabs
           id="cartmgmt"
@@ -104,12 +104,12 @@ export function AdminCart() {
       </div>
       {tab === "mine" && others.length > 0 && (
         <section aria-labelledby="others-h" className="space-y-4">
-          <h2 id="others-h" className="text-xl font-semibold">
+          <h2 id="others-h" className="font-serif text-xl font-medium">
             Other open carts
           </h2>
           {others.map((c) =>
             can("cart:manage_all") ? (
-              <div key={c.id} className="rounded-lg border border-border p-4">
+              <div key={c.id} className="rounded-xl border border-border bg-surface shadow-card p-4">
                 <RunCart cart={c} vendors={allVendors} openOwners={openOwners} mutate={mutate} />
               </div>
             ) : (
@@ -124,7 +124,7 @@ export function AdminCart() {
 
 function ReadOnlyCart({ cart }: { cart: CartView }) {
   return (
-    <details className="rounded-lg border border-border p-4">
+    <details className="rounded-xl border border-border bg-surface shadow-card p-4">
       <summary className="cursor-pointer">
         <span className="font-semibold">{cart.title ?? "Open cart"}</span>{" "}
         <span className="text-sm text-muted">
@@ -258,7 +258,7 @@ function Triage({ vendors, openOwners, onMoved }: { vendors: Vendor[]; openOwner
       {!data?.length ? (
         <EmptyState title="The triage list is empty" />
       ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border">
+        <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">
           {data.map((r) => (
             <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
               <RequestDetails r={r} vendors={vendors} />
@@ -313,7 +313,7 @@ function RunCart({
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h2 className="text-xl font-bold">{cart.title ?? "Open cart"}</h2>
+          <h2 className="font-serif text-xl font-medium">{cart.title ?? "Open cart"}</h2>
           <p className="text-sm text-muted">
             Run by {cart.owner.id === me.id ? "you" : cart.owner.name}
             {cart.target_date && ` · target ${formatDate(cart.target_date)}`}
@@ -332,7 +332,7 @@ function RunCart({
         </div>
       </div>
 
-      <div aria-live="polite" className="rounded-lg border border-border bg-surface p-3 text-sm">
+      <div aria-live="polite" className="rounded-xl bg-surface-2 p-3 text-sm">
         <p className="flex flex-wrap gap-x-6 gap-y-1">
           <span>
             <strong>{cart.totals.items}</strong> items
@@ -364,7 +364,7 @@ function RunCart({
         {pending.length === 0 ? (
           <p className="text-sm text-muted">No pending requests.</p>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border">
+          <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">
             {pending.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
                 <RequestDetails r={r} vendors={vendors} />

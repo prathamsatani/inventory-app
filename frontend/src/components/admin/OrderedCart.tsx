@@ -70,7 +70,7 @@ export function OrderedCart({ cartId }: { cartId: string }) {
         ← Cart management
       </Link>
       <div>
-        <h1 className="text-2xl font-bold">Cart #{s.cart_id} {s.status === "ordered" ? "ordered" : `(${s.status})`}</h1>
+        <h1 className="text-2xl md:text-3xl">Cart #{s.cart_id} {s.status === "ordered" ? "ordered" : `(${s.status})`}</h1>
         {s.ordered_at && <p className="text-sm text-muted">Ordered {formatDateTime(s.ordered_at)}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
@@ -105,7 +105,7 @@ export function OrderedCart({ cartId }: { cartId: string }) {
         ) : !notes.data?.length ? (
           <p className="text-sm text-muted">No vendor notes yet.</p>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border text-sm">
+          <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card text-sm">
             {notes.data.map((n) => (
               <li key={n.id} className="p-3">
                 <p className="font-medium">

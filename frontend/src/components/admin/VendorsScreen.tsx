@@ -43,7 +43,7 @@ export function VendorsScreen() {
 
   return (
     <div className="max-w-2xl space-y-8">
-      <h1 className="text-2xl font-bold">My vendors</h1>
+      <h1 className="text-2xl md:text-3xl">My vendors</h1>
       <p className="text-sm text-muted">Items from your shops go to your cart. Each shop has one owner.</p>
 
       <form
@@ -78,7 +78,7 @@ export function VendorsScreen() {
           Your shops
         </h2>
         {mine.length ? (
-          <ul className="divide-y divide-border rounded-lg border border-border">{mine.map((v) => row(v, "release"))}</ul>
+          <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">{mine.map((v) => row(v, "release"))}</ul>
         ) : (
           <EmptyState title="You don’t look after any shops yet">Claim one below to open a cart.</EmptyState>
         )}
@@ -90,7 +90,7 @@ export function VendorsScreen() {
           Shops without an owner
         </h2>
         {unowned.length ? (
-          <ul className="divide-y divide-border rounded-lg border border-border">{unowned.map((v) => row(v, "claim"))}</ul>
+          <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">{unowned.map((v) => row(v, "claim"))}</ul>
         ) : (
           <p className="text-sm text-muted">Every shop has an owner.</p>
         )}

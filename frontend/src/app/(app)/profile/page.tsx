@@ -87,7 +87,7 @@ function PasswordForm() {
 export default function ProfilePage() {
   return (
     <div className="max-w-xl space-y-8">
-      <h1 className="text-2xl font-bold">Profile</h1>
+      <h1 className="text-2xl md:text-3xl">Profile</h1>
       <DetailsForm />
       <PasswordForm />
     </div>

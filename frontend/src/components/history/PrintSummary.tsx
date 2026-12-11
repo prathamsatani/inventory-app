@@ -23,7 +23,7 @@ export function PrintSummary({ cartId }: { cartId: string }) {
         <Button onClick={() => window.print()}>Print / Save as PDF</Button>
       </div>
       <header>
-        <h1 className="text-2xl font-bold">Order summary, cart #{data.cart_id}</h1>
+        <h1 className="text-2xl md:text-3xl">Order summary, cart #{data.cart_id}</h1>
         <p className="text-sm">{data.ordered_at ? `Ordered ${formatDateTime(data.ordered_at)}` : `Status: ${data.status}`}</p>
       </header>
       {data.vendors.length === 0 && <EmptyState title="No items in this cart" />}
@@ -33,7 +33,7 @@ export function PrintSummary({ cartId }: { cartId: string }) {
             <span>{v.vendor.name}</span>
             <span>{formatMoney(v.subtotal)}</span>
           </h2>
-          <Table caption={`${v.vendor.name} order lines`}>
+          <Table flat caption={`${v.vendor.name} order lines`}>
             <thead>
               <tr>
                 <Th>Product</Th>

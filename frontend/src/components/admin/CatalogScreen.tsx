@@ -71,7 +71,7 @@ function ImportCsv({ onDone }: { onDone: () => void }) {
   const [result, setResult] = useState<ImportResult | null>(null);
   const [file, setFile] = useState<File | null>(null);
   return (
-    <section aria-labelledby="imp-h" className="space-y-3 rounded-lg border border-border p-3">
+    <section aria-labelledby="imp-h" className="space-y-3 rounded-xl border border-border bg-surface shadow-card p-3">
       <h2 id="imp-h" className="font-semibold">
         Import products from CSV
       </h2>
@@ -410,7 +410,7 @@ export function CatalogScreen() {
   const [tab, setTab] = useState<"products" | "vendors">("products");
   return (
     <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Catalog</h1>
+      <h1 className="text-2xl md:text-3xl">Catalog</h1>
       <Tabs
         id="catalog"
         tabs={[
