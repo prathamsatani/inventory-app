@@ -3,6 +3,6 @@ import type { CartView } from "@/lib/api/types";
 import { CartScreen } from "@/components/cart/CartScreen";
 
 export default async function HomePage() {
-  const { data } = await serverGet<CartView>("/carts/current");
+  const { data } = await serverGet<CartView[]>("/carts/open");
   return <CartScreen initial={data} />;
 }

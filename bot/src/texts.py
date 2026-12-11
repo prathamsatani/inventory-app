@@ -53,6 +53,7 @@ START_OVER_WORDS = frozenset({"start over", "restart", "reset", "new chat"})
 STARTED_OVER = "Okay, starting fresh. What do you need?"
 CONFIRM_ASK = "{summary}\n\nShall I go ahead?"
 CONFIRM_MANY = "I'll make these changes:\n{lines}\n\nShall I go ahead?"
+NOT_ADDED = "Not added:\n{lines}"
 BTN_CONFIRM = "Confirm"
 BTN_CANCEL = "Cancel"
 CANCELLED = "Okay, I didn't change anything."
@@ -71,10 +72,22 @@ NO_NO_WORDS = frozenset({"no", "n", "nope", "cancel", "stop", "👎"})
 # Backend errors in plain words (7.12); keys are the backend's error codes.
 ERRORS = {
     "no_open_cart": "There's no open cart right now. An Admin needs to start one.",
+    "no_own_cart": "You don't have an open cart. Open one first.",
+    "cart_not_open": "{what} goes in {cart}, which isn't open right now.",
+    "cart_changed": "That now goes to {title}, so nothing changed. Please check and try again.",
+    "vendor_unowned": "No Admin looks after that shop yet, so it can't be added. A Superadmin has been told.",
+    "vendor_inactive": "That shop is no longer used.",
+    "not_cart_owner": "That cart is run by {owner}, so only they can do that.",
+    "already_handled": "That request was already {action}{by}.",
+    "wrong_owner": "That product's shop belongs to another Admin's cart. Move the request there instead.",
+    "vendor_in_open_cart": "That shop still has items or requests in your open cart.",
+    "owner_has_open_cart": "That person has an open cart. It needs to be checked out or cancelled first.",
+    "no_vendors": "You don't look after any shops yet. Claim some in the console first.",
+    "in_triage": "That request is on the triage list. Move it into your cart first (route_request).",
     "cart_closed": "The cart was just ordered, so nothing changed.",
     "requests_pending": "{n} item requests still need a decision before checkout.",
     "cart_empty": "The cart is empty, so there's nothing to order.",
-    "open_cart_exists": "There's already an open cart.",
+    "open_cart_exists": "You already have an open cart.",
     "not_pending": "Someone already decided this request.",
     "item_gone": "I couldn't find that any more — someone may have removed it.",
     "not_yours": "That belongs to someone else, so only an Admin can change it.",

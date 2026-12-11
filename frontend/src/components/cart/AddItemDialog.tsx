@@ -1,13 +1,19 @@
 "use client";
 import { useEffect, useState } from "react";
 import { api, qs, useApi } from "@/lib/api/client";
-import type { Page, Product } from "@/lib/api/types";
+import type { CartRef, Page, Product } from "@/lib/api/types";
 import { formatMoney } from "@/lib/format";
 import { useSubmit } from "@/lib/useSubmit";
-import { Button, Dialog, EmptyState, ErrorState, FormError, Input, Spinner, Tabs } from "@/components/ui";
+import { Button, Dialog, EmptyState, ErrorState, FormError, Input, Spinner, Tabs, useToast } from "@/components/ui";
 import { RequestForm } from "./RequestForm";
 
-function CatalogTab({ cartId, onDone }: { cartId: number; onDone: () => Promise<void> }) {
+/** Where a product goes: "Groceries (Pooja)", or why it can't be added. */
+function cartNote(p: Product) {
+  if (!p.cart) return "No Admin looks after this shop yet";
+  return `${p.cart.title} (${p.cart.owner.name})${p.cart.open_cart_id ? "" : " · not open right now"}`;
+}
+
+function CatalogTab({ onDone }: { onDone: (msg: string) => Promise<void> }) {
   const [q, setQ] = useState("");
   const [debounced, setDebounced] = useState("");
   const [picked, setPicked] = useState<Product | null>(null);
@@ -25,8 +31,12 @@ function CatalogTab({ cartId, onDone }: { cartId: number; onDone: () => Promise<
         if (!picked) return;
         const quantity = Number(new FormData(e.currentTarget).get("quantity"));
         await run(async () => {
-          await api.post(`/carts/${cartId}/items`, { product_id: picked.id, quantity });
-          await onDone();
+          const r = await api.post<{ cart: CartRef }>("/items", {
+            product_id: picked.id,
+            quantity,
+            expect_cart_id: picked.cart?.open_cart_id ?? undefined,
+          });
+          await onDone(`Added to ${r.cart.title ?? "the cart"}`);
         });
       }}
     >
@@ -43,11 +53,13 @@ function CatalogTab({ cartId, onDone }: { cartId: number; onDone: () => Promise<
           <ul className="divide-y divide-border">
             {data.items.map((p) => (
               <li key={p.id}>
-                <label className="flex cursor-pointer items-center gap-3 p-2 text-sm has-[:checked]:bg-primary/10">
-                  <input type="radio" name="product" checked={picked?.id === p.id} onChange={() => setPicked(p)} />
+                <label className={`flex items-center gap-3 p-2 text-sm has-[:checked]:bg-primary/10 ${p.cart?.open_cart_id ? "cursor-pointer" : "text-muted"}`}>
+                  <input type="radio" name="product" checked={picked?.id === p.id} disabled={!p.cart?.open_cart_id} onChange={() => setPicked(p)} />
                   <span className="flex-1">
                     {p.name}
-                    <span className="block text-xs text-muted">{p.vendor.name}</span>
+                    <span className="block text-xs text-muted">
+                      {p.vendor.name} · {cartNote(p)}
+                    </span>
                   </span>
                   <span>{formatMoney(p.price)}</span>
                 </label>
@@ -67,20 +79,12 @@ function CatalogTab({ cartId, onDone }: { cartId: number; onDone: () => Promise<
 }
 
 /** Add from catalog or submit a new item request. onDone refreshes the cart; errors bubble to the form. */
-export function AddItemDialog({
-  open,
-  cartId,
-  onClose,
-  onChanged,
-}: {
-  open: boolean;
-  cartId: number;
-  onClose: () => void;
-  onChanged: () => Promise<void>;
-}) {
+export function AddItemDialog({ open, onClose, onChanged }: { open: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const [tab, setTab] = useState<"catalog" | "request">("catalog");
-  const done = async () => {
+  const toast = useToast();
+  const done = async (msg: string) => {
     await onChanged();
+    toast(msg);
     onClose();
   };
   return (
@@ -96,15 +100,15 @@ export function AddItemDialog({
       />
       <div id="add-panel" role="tabpanel" aria-labelledby={`add-tab-${tab}`} className="pt-4">
         {tab === "catalog" ? (
-          <CatalogTab cartId={cartId} onDone={done} />
+          <CatalogTab onDone={done} />
         ) : (
           <>
             <p className="mb-3 text-sm text-muted">Can’t find it? Describe what you need. An admin will match it to a product.</p>
             <RequestForm
               submitLabel="Submit request"
               onSubmit={async (body) => {
-                await api.post(`/carts/${cartId}/requests`, body);
-                await done();
+                const r = await api.post<{ cart: CartRef | null }>("/requests", body);
+                await done(r.cart ? `Requested in ${r.cart.title ?? "the cart"}` : "Request sent to the triage list");
               }}
             />
           </>

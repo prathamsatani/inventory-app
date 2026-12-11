@@ -57,7 +57,7 @@ export function AppHeader() {
   const { me, can } = useSession();
   const path = usePathname();
   const links = [
-    { href: "/", label: "Cart" },
+    { href: "/", label: "Carts" },
     { href: "/history", label: "History" },
     { href: "/profile", label: "Profile" },
     ...(can("cart:create") || can("analytics:view") || can("catalog:manage") ? [{ href: "/admin", label: "Admin" }] : []),

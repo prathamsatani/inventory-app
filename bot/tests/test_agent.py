@@ -40,13 +40,15 @@ async def test_add_item_waits_for_confirm_then_runs_once(deps, worker):
         calls(("add_item", {"product_id": oat, "quantity": 2})),
     )
     [ask] = await say(deps, worker, ME, "add 2 oat milks")
-    assert ask.body.startswith("Add 2 x Oat milk ($3.49 each) to Weekly groceries.")
+    assert ask.body.startswith(
+        "Add 2 x Oat milk ($3.49 each) to Weekly groceries (Pooja)."
+    )
     assert ask.payloads[0].startswith("confirm:")
     assert deps.backend.lines == []  # nothing changed yet
     assert tool_responses(deps) == [{"status": "awaiting_confirmation"}]
 
     [done] = await tap(deps, worker, ME, ask.payloads[0])
-    assert done.body == "Done. Added 2 x Oat milk."
+    assert done.body == "Done. Added 2 x Oat milk to Weekly groceries."
     assert [(ln["product_id"], ln["quantity"]) for ln in deps.backend.lines] == [
         (oat, 2)
     ]
@@ -61,7 +63,7 @@ async def test_yes_word_confirms(deps, worker):
     deps.llm.then(calls(("add_item", {"product_id": oat, "quantity": 1})))
     await say(deps, worker, ME, "one oat milk")
     [done] = await say(deps, worker, ME, "Yes!")
-    assert done.body == "Done. Added 1 x Oat milk."
+    assert done.body == "Done. Added 1 x Oat milk to Weekly groceries."
     assert len(deps.llm.requests) == 1  # the yes never went to the model
 
 
@@ -103,7 +105,7 @@ async def test_backend_error_at_confirm_is_reported_in_plain_words(deps, worker)
     [ask] = await say(deps, worker, ME, "one oat milk")
     from src.backend import ApiError
 
-    deps.backend.fail["POST /carts/7/items"] = ApiError(
+    deps.backend.fail["POST /items"] = ApiError(
         409, {"code": "cart_closed", "message": "closed"}
     )
     [r] = await tap(deps, worker, ME, ask.payloads[0])
@@ -116,14 +118,19 @@ async def test_two_changes_in_one_confirmation(deps, worker):
     deps.llm.then(
         calls(
             ("add_item", {"product_id": oat, "quantity": 1}),
-            ("request_item", {"name": "dish soap", "quantity": 1, "brand": "Dawn"}),
+            (
+                "request_item",
+                {"name": "dish soap", "quantity": 1, "brand": "Dawn", "vendor": "1"},
+            ),
         )
     )
     [ask] = await say(deps, worker, ME, "oat milk and dawn dish soap")
-    assert "- Add 1 x Oat milk" in ask.body
-    assert "- Ask an Admin for 1 x “dish soap” (brand Dawn)" in ask.body
+    assert "Weekly groceries (Pooja)\n  - 1 x Oat milk ($3.49 each)\n" in ask.body
+    assert "  - Request: 1 x “dish soap” (brand Dawn) — Costco" in ask.body
     [done] = await tap(deps, worker, ME, ask.payloads[0])
-    assert done.body.startswith("Done. Added 1 x Oat milk.\nAsked for 1 x “dish soap”")
+    assert done.body.startswith(
+        "Done. Added 1 x Oat milk to Weekly groceries.\nAsked for 1 x “dish soap”"
+    )
     assert deps.backend.requests[0]["req_brand"] == "Dawn"
 
 
@@ -173,7 +180,7 @@ async def test_names_never_reach_the_model(deps, worker):
         {"id": 100, "owner": bob.id, "product_id": oat, "quantity": 3}
     )
     deps.llm.then(
-        calls(("get_cart", {})),
+        calls(("get_carts", {"cart_id": 7})),
         text(f"[[M{bob.id}]] wants 3 oat milks. [[M99]] wants nothing."),
     )
     [r] = await say(deps, worker, ME, "what's in the cart?")
@@ -216,7 +223,7 @@ async def test_three_short_choices_are_buttons(deps, worker):
 async def test_expired_token_is_refreshed_once(deps, worker):
     me, _ = setup(deps)
     deps.backend.expired_tokens.add(f"tok-{me.id}")
-    deps.llm.then(calls(("get_cart", {})), text("Here it is."))
+    deps.llm.then(calls(("get_carts", {})), text("Here it is."))
     [r] = await say(deps, worker, ME, "cart?")
     assert r.body == "Here it is."
     assert "error" not in tool_responses(deps)[0]
@@ -254,7 +261,7 @@ async def test_model_down_and_blocked(deps, worker):
 async def test_too_many_model_calls(deps, worker):
     setup(deps)
     deps.settings = make_settings(llm_max_calls=2)
-    deps.llm.then(calls(("get_cart", {})), calls(("get_cart", {})))
+    deps.llm.then(calls(("get_carts", {})), calls(("get_carts", {})))
     [r] = await say(deps, worker, ME, "loop forever")
     assert r.body == texts.STUCK
 

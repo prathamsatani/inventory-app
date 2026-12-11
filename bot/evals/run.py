@@ -48,12 +48,35 @@ def build(
     case: Case, settings: Settings, store: Store, gemini
 ) -> tuple[Deps, Recording]:
     b = FakeBackend()
-    me = b.add(ME, "Mia", "Member", perms=ADMIN_PERMS if case.admin else MEMBER_PERMS)
+    perms = MEMBER_PERMS
+    if case.admin:
+        perms = ADMIN_PERMS | ({"cart:manage_all"} if case.superadmin else set())
+    me = b.add(ME, "Mia", "Member", perms=perms)
     bob = b.add(BOB, "Bob", "Brown")
-    ids = {n: b.product(n, p, v) for n, p, v in CATALOG + case.catalog_extra}
+    # Two cart owners: groceries (Mia herself in admin cases, else Pooja) and Ravi,
+    # who owns Target (household things).
+    grocer = (
+        me if case.admin else b.add("+15550100003", "Pooja", "Patil", perms=ADMIN_PERMS)
+    )
+    ravi = b.add("+15550100004", "Ravi", "Rao", perms=ADMIN_PERMS)
+    b.vendors[0]["owner_id"] = grocer.id
+    target = b.vendor("Target", owner=ravi.id)
+    ids = {
+        n: b.product(n, p, v, vendor_id=target if v == "Target" else 1)
+        for n, p, v in CATALOG + case.catalog_extra
+    }
+    carts = {}
     if not case.no_cart:
-        b.open_cart()
+        carts[grocer.id] = b.open_cart("Weekly groceries", owner=grocer.id)
+    if case.ravi_open:
+        carts[ravi.id] = b.open_cart("Household", owner=ravi.id)
     owner = {"me": me.id, "bob": bob.id}
+
+    shop = {n: v for n, _, v in CATALOG + case.catalog_extra}
+
+    def cart_of(name):
+        return carts.get(ravi.id if shop[name] == "Target" else grocer.id)
+
     for i, (name, qty, who) in enumerate(case.lines):
         b.lines.append(
             {
@@ -61,8 +84,19 @@ def build(
                 "owner": owner[who],
                 "product_id": ids[name],
                 "quantity": qty,
+                "cart_id": cart_of(name),
             }
         )
+    blank = dict.fromkeys(
+        (
+            "req_description",
+            "req_brand",
+            "req_url",
+            "req_notes",
+            "req_vendor_id",
+            "req_estimated_price",
+        )
+    )
     for i, (name, qty, who) in enumerate(case.requests):
         b.requests.append(
             {
@@ -70,16 +104,17 @@ def build(
                 "owner": owner[who],
                 "req_name": name,
                 "quantity": qty,
-                **dict.fromkeys(
-                    (
-                        "req_description",
-                        "req_brand",
-                        "req_url",
-                        "req_notes",
-                        "req_preferred_vendor",
-                        "req_estimated_price",
-                    )
-                ),
+                **blank,
+            }
+        )
+    for i, (name, qty, who) in enumerate(case.triage):
+        b.triage.append(
+            {
+                "id": 600 + i,
+                "owner": owner[who],
+                "req_name": name,
+                "quantity": qty,
+                **blank,
             }
         )
     rec = Recording(gemini)

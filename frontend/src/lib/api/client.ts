@@ -59,21 +59,12 @@ export function useApi<T>(key: string | null, config?: SWRConfiguration<T, ApiEr
   return useSWR<T, ApiError>(key, (k: string) => api.get<T>(k), config);
 }
 
-/**
- * The open cart, polled. "No open cart" (404) resolves to null instead of an error:
- * SWR pauses interval polling while a key is in error, so an error here would stop
- * viewers from ever seeing a newly created cart (FR-CART-9).
- */
-export function useCurrentCart(config?: SWRConfiguration<CartView | null, ApiError>) {
-  return useSWR<CartView | null, ApiError>(
-    "/carts/current",
-    (k: string) =>
-      api.get<CartView>(k).catch((e) => {
-        if (e instanceof ApiError && e.status === 404) return null;
-        throw e;
-      }),
-    { refreshInterval: 5000, shouldRetryOnError: false, ...config },
-  );
+/** The open carts (own first), polled so new carts and lines show up (FR-CART-9). */
+export function useOpenCarts(config?: SWRConfiguration<CartView[], ApiError>) {
+  return useSWR<CartView[], ApiError>("/carts/open", (k: string) => api.get<CartView[]>(k), {
+    refreshInterval: 5000,
+    ...config,
+  });
 }
 
 /** Build a query string from defined, non-empty values. */

@@ -1,12 +1,14 @@
 "use client";
 import { useState } from "react";
+import { useApi } from "@/lib/api/client";
 import { useSubmit } from "@/lib/useSubmit";
-import type { ItemRequest } from "@/lib/api/types";
-import { Button, FormError, Input, Textarea } from "@/components/ui";
+import type { ItemRequest, Page, Vendor } from "@/lib/api/types";
+import { Button, FormError, Input, Select, Textarea } from "@/components/ui";
 
-const OPTIONAL = ["req_description", "req_brand", "req_url", "req_preferred_vendor", "req_estimated_price", "req_notes"] as const;
+const OPTIONAL = ["req_description", "req_brand", "req_url", "req_estimated_price", "req_notes"] as const;
 
-/** Create/edit form for an item request. onSubmit receives the API body; throw ApiError to show errors. */
+/** Create/edit form for an item request. onSubmit receives the API body; throw ApiError to show errors.
+ * New requests pick a shop (which decides the cart) or "Not sure" (the triage list); the shop can't be edited. */
 export function RequestForm({
   initial,
   submitLabel,
@@ -21,6 +23,8 @@ export function RequestForm({
   const { busy, error, fields, run } = useSubmit();
   const [onlyName, setOnlyName] = useState(!initial || initial.detail_score === 0);
   const val = (k: (typeof OPTIONAL)[number]) => initial?.[k] ?? "";
+  const { data: vendors } = useApi<Page<Vendor>>(initial ? null : "/vendors?limit=200");
+  const owned = vendors?.items.filter((v) => v.is_active && v.owner) ?? [];
   return (
     <form
       className="space-y-3"
@@ -35,6 +39,7 @@ export function RequestForm({
           req_name: String(f.get("req_name") ?? "").trim(),
           quantity: Number(f.get("quantity")),
         };
+        if (!initial) body.vendor_id = f.get("vendor_id") ? Number(f.get("vendor_id")) : null;
         for (const k of OPTIONAL) {
           const v = String(f.get(k) ?? "").trim();
           if (initial) body[k] = v || null; // PATCH: empty clears the field
@@ -51,7 +56,16 @@ export function RequestForm({
       <Textarea label="Description" name="req_description" defaultValue={val("req_description")} hint="Size, colour, model, e.g. “Assorted, chisel tip, pack of 12”." error={fields.req_description} />
       <div className="grid gap-3 sm:grid-cols-2">
         <Input label="Brand" name="req_brand" defaultValue={val("req_brand")} hint="e.g. Expo" error={fields.req_brand} />
-        <Input label="Preferred vendor" name="req_preferred_vendor" defaultValue={val("req_preferred_vendor")} hint="e.g. Office Depot" error={fields.req_preferred_vendor} />
+        {!initial && (
+          <Select label="Shop" name="vendor_id" defaultValue="" hint="The shop decides whose cart it goes to." error={fields.vendor_id}>
+            <option value="">Not sure (an Admin places it)</option>
+            {owned.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.name} ({v.owner!.name}’s cart)
+              </option>
+            ))}
+          </Select>
+        )}
         <Input label="Link" name="req_url" type="url" defaultValue={val("req_url")} hint="Product page URL" error={fields.req_url} />
         <Input label="Estimated price (USD)" name="req_estimated_price" inputMode="decimal" defaultValue={val("req_estimated_price")} hint="e.g. 12.50" error={fields.req_estimated_price} />
       </div>

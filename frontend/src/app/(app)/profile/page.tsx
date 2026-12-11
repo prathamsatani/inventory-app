@@ -6,7 +6,7 @@ import { useSubmit } from "@/lib/useSubmit";
 import { Button, FormError, Input, useToast } from "@/components/ui";
 
 function DetailsForm() {
-  const { me } = useSession();
+  const { me, can } = useSession();
   const router = useRouter();
   const toast = useToast();
   const { busy, error, fields, run } = useSubmit();
@@ -17,7 +17,8 @@ function DetailsForm() {
         e.preventDefault();
         const f = new FormData(e.currentTarget);
         const s = (k: string) => String(f.get(k) ?? "").trim();
-        const body = { fname: s("fname"), lname: s("lname"), contact_number: s("contact_number") || null, region: s("region") || null };
+        const body: Record<string, unknown> = { fname: s("fname"), lname: s("lname"), contact_number: s("contact_number") || null, region: s("region") || null };
+        if (can("cart:create")) body.cart_label = s("cart_label") || null;
         if (await run(() => api.patch("/users/me", body))) {
           toast("Profile saved");
           router.refresh();
@@ -34,6 +35,9 @@ function DetailsForm() {
         <Input label="Last name" name="lname" defaultValue={me.lname} required error={fields.lname} />
         <Input label="Contact number" name="contact_number" type="tel" defaultValue={me.contact_number ?? ""} error={fields.contact_number} />
         <Input label="Region" name="region" defaultValue={me.region ?? ""} error={fields.region} />
+        {can("cart:create") && (
+          <Input label="Cart label" name="cart_label" maxLength={40} defaultValue={me.cart_label ?? ""} hint="Names your cart, e.g. “Groceries”." error={fields.cart_label} />
+        )}
       </div>
       <Button type="submit" disabled={busy}>
         {busy ? "Saving…" : "Save"}

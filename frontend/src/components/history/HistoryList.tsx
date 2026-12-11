@@ -2,11 +2,19 @@
 import Link from "next/link";
 import { useState } from "react";
 import { qs, useApi } from "@/lib/api/client";
-import type { CartListItem, MyHistoryRow, Page, Product, Vendor } from "@/lib/api/types";
+import type { CartListItem, MyHistoryRow, Page, Product, UserRef, Vendor } from "@/lib/api/types";
 import { formatDate, formatDateTime, formatMoney } from "@/lib/format";
 import { Button, EmptyState, ErrorState, Input, Select, Skeleton, Table, Td, Th } from "@/components/ui";
 
 const PAGE = 20;
+
+/** Cart owners to filter by: today's vendor owners. ponytail: a past owner who no longer owns a vendor is
+ * missing from the list; add a /users/owners endpoint if that matters. */
+export function vendorOwners(vendors: Vendor[] | undefined): UserRef[] {
+  const m = new Map<number, UserRef>();
+  for (const v of vendors ?? []) if (v.owner) m.set(v.owner.id, v.owner);
+  return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
 
 function Pager({ offset, total, onChange }: { offset: number; total: number; onChange: (o: number) => void }) {
   if (total <= PAGE) return null;
@@ -77,7 +85,7 @@ function Mine() {
 }
 
 function All() {
-  const [draft, setDraft] = useState({ from: "", to: "", vendor_id: "", product_id: "" });
+  const [draft, setDraft] = useState({ from: "", to: "", vendor_id: "", product_id: "", owner_id: "" });
   const [applied, setApplied] = useState(draft);
   const [offset, setOffset] = useState(0);
   const vendors = useApi<Page<Vendor>>("/vendors?limit=200");
@@ -89,7 +97,7 @@ function All() {
   return (
     <div className="space-y-4">
       <form
-        className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 lg:items-end"
+        className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6 lg:items-end"
         onSubmit={(e) => {
           e.preventDefault();
           setApplied(draft);
@@ -103,6 +111,14 @@ function All() {
           {vendors.data?.items.map((v) => (
             <option key={v.id} value={v.id}>
               {v.name}
+            </option>
+          ))}
+        </Select>
+        <Select label="Cart owner" value={draft.owner_id} onChange={set("owner_id")}>
+          <option value="">All owners</option>
+          {vendorOwners(vendors.data?.items).map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.name}
             </option>
           ))}
         </Select>
@@ -128,6 +144,7 @@ function All() {
             <thead>
               <tr>
                 <Th>Cart</Th>
+                <Th>Owner</Th>
                 <Th>Ordered</Th>
                 <Th>By</Th>
                 <Th className="text-right">Items</Th>
@@ -142,6 +159,7 @@ function All() {
                       {c.title ?? `Cart #${c.id}`}
                     </Link>
                   </Td>
+                  <Td>{c.owner.name}</Td>
                   <Td>{formatDateTime(c.ordered_at)}</Td>
                   <Td>{c.ordered_by?.name ?? "—"}</Td>
                   <Td className="text-right">{c.item_count}</Td>
