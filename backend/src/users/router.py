@@ -11,6 +11,7 @@ from src.auth.permissions import has_permission
 from src.db import Conflict, Session, now
 from src.notifications.models import Notification
 from src.notifications.service import notify
+from src.products.ownership import release_if_not_owner
 from src.schemas import Page, user_ref
 from src.users.schemas import (
     AdminUserUpdate,
@@ -397,6 +398,7 @@ def deactivate_user(
         user.is_active = False
         user.token_version += 1  # ends their sessions now
         _keep_a_superadmin(active)
+        release_if_not_owner(db, user, actor, request)  # FR-ADM-11
         audit.log(db, actor.id, "user.deactivated", "user", user.id, request=request)
         db.commit()
     return detail(user)
@@ -448,6 +450,7 @@ def set_user_role(
         before = {"role_id": user.role.id, "role": user.role.name}
         user.role = role
         _keep_a_superadmin(active)
+        release_if_not_owner(db, user, actor, request)  # FR-ADM-11
         audit.log(
             db,
             actor.id,
@@ -477,6 +480,7 @@ def _override_change(
     else:
         user.overrides[permission] = allow
     _keep_a_superadmin(active)
+    release_if_not_owner(db, user, actor, None)  # FR-ADM-11: e.g. cart:create denied
     return user, before
 
 

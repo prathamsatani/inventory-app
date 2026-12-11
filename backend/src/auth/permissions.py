@@ -35,7 +35,14 @@ ROLES = [
     (
         "Superadmin",
         "Admin",
-        ["user:manage", "cart:delete", "rbac:manage", "audit:read"],
+        [
+            "user:manage",
+            "cart:delete",
+            "rbac:manage",
+            "audit:read",
+            "cart:manage_all",  # act on any owner's cart (v0.3)
+            "vendor:assign",  # give vendors to cart owners (v0.3)
+        ],
     ),
 ]
 

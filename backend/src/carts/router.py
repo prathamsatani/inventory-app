@@ -21,10 +21,19 @@ from src.auth.models import User
 from src.auth.permissions import has_permission
 from src.carts import schemas as s
 from src.carts import service
-from src.carts.models import Cart, CartItem, CartStatus, CartVendorNote, ItemStatus
-from src.carts.service import err, get_cart, get_line, label, money, open_cart
-from src.db import Conflict, Session, UniqueViolation, now
-from src.notifications.service import active_user_ids, notify, user_ids_with_permission
+from src.carts.models import (
+    Cart,
+    CartItem,
+    CartStatus,
+    CartVendorNote,
+    ItemStatus,
+    TriageRequest,
+    TriageStatus,
+)
+from src.carts.service import err, get_cart, get_line, money, open_cart, require_run
+from src.db import Conflict, Session, UniqueViolation, next_id, now
+from src.notifications.service import notify
+from src.products import ownership as own
 from src.products.models import Product, Vendor
 from src.products.router import paginate
 from src.schemas import Page, csv_cell, user_ref
@@ -48,25 +57,28 @@ Offset = Query(0, ge=0)
 # --- carts ---------------------------------------------------------------------------
 
 
-@router.get("/carts/current", response_model=s.CartView)
-def current_cart(
+@router.get("/carts/open", response_model=list[s.CartView])
+def open_carts(
     response: Response,
     if_none_match: str | None = Header(None),
     user: User = Depends(cart_read),
     db: Session = Depends(get_db),
 ):
-    cart = next((c for c in db.all(Cart) if c.status == CartStatus.open), None)
-    if cart is None:
-        raise err(404, "no_open_cart", "There is no open cart.")
-    view = service.cart_view(db, cart, user)
+    """Every open cart, the viewer's own first (FR-CART-3)."""
+    carts = sorted(
+        (c for c in db.all(Cart) if c.status == CartStatus.open),
+        key=lambda c: (c.owner_id != user.id, (c.title or "").lower(), c.id),
+    )
+    views = [service.cart_view(db, c, user) for c in carts]
     # Hash of the exact body (live prices, names and can_edit included), salted with
     # the viewer since can_edit is per user.
-    digest = hashlib.sha256(f"{user.id}:{view.model_dump_json()}".encode()).hexdigest()
-    headers = {"ETag": f'"cart-{cart.id}-{digest[:16]}"', "Cache-Control": "no-cache"}
+    body = ",".join(v.model_dump_json() for v in views)
+    digest = hashlib.sha256(f"{user.id}:{body}".encode()).hexdigest()
+    headers = {"ETag": f'"carts-{digest[:16]}"', "Cache-Control": "no-cache"}
     if if_none_match and headers["ETag"] in if_none_match:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     response.headers.update(headers)
-    return view
+    return views
 
 
 @router.post("/carts", response_model=s.CartView, status_code=status.HTTP_201_CREATED)
@@ -76,25 +88,33 @@ def create_cart(
     user: User = Depends(cart_create),
     db: Session = Depends(get_db),
 ):
-    taken = err(409, "open_cart_exists", "Another cart is already open.")
-    if any(c.status == CartStatus.open for c in db.all(Cart)):
+    taken = err(409, "open_cart_exists", "You already have an open cart.")
+    if not any(v.owner_id == user.id and v.is_active for v in db.all(Vendor)):
+        raise err(422, "no_vendors", "Claim at least one vendor before opening a cart.")
+    if own.open_cart_of(db, user.id) is not None:
         raise taken
     cart = db.add(
-        Cart(title=data.title, target_date=data.target_date, created_by=user.id)
+        Cart(
+            title=data.title or own.cart_label(user),
+            target_date=data.target_date,
+            owner_id=user.id,
+            created_by=user.id,
+        )
     )
-    log(db, user.id, "cart.created", "cart", cart.id, request=request)
-    notify(
+    db.lock(user)  # a demotion committing meanwhile makes this fail (design 5.3)
+    log(
         db,
-        active_user_ids(db),
+        user.id,
         "cart.created",
-        f"{user.fname} {user.lname} opened {label(cart)}. Add your items.",
         "cart",
         cart.id,
-        data={"cart": label(cart), "by": f"{user.fname} {user.lname}"},
+        after={"owner_id": user.id},
+        request=request,
     )
+    # FR-NOT-1 suspended in 0.3: no household-wide "cart opened" notification.
     try:
         db.commit()
-    except UniqueViolation:  # marker one_open_cart: a concurrent create won
+    except UniqueViolation:  # marker one_open_cart_per_owner: a concurrent create won
         raise taken from None
     return service.cart_view(db, cart, user)
 
@@ -106,6 +126,7 @@ def list_carts(
     to: date | None = None,
     vendor_id: int | None = None,
     product_id: int | None = None,
+    owner_id: int | None = None,
     limit: int = Limit,
     offset: int = Offset,
     _: User = Depends(history_read),
@@ -122,6 +143,8 @@ def list_carts(
     for c in db.all(Cart):
         when = c.ordered_at or c.created_at
         if c.status != wanted or (lo and when < lo) or (hi and when >= hi):
+            continue
+        if owner_id is not None and c.owner_id != owner_id:
             continue
         lines = [i for i in db.all(CartItem, c.id) if i.product_id]
         if vendor_id is not None and not any(
@@ -154,6 +177,7 @@ def list_carts(
         s.CartListItem(
             id=c.id,
             title=c.title,
+            owner=user_ref(users[c.owner_id]),
             status=c.status,
             created_at=c.created_at,
             ordered_at=c.ordered_at,
@@ -204,24 +228,25 @@ def cancel_cart(
 # --- catalog lines -------------------------------------------------------------------
 
 
-@router.post(
-    "/carts/{cart_id}/items", response_model=s.Item, status_code=status.HTTP_201_CREATED
-)
+@router.post("/items", response_model=s.Added, status_code=status.HTTP_201_CREATED)
 def add_item(
-    cart_id: int,
     data: s.ItemAdd,
     user: User = Depends(cart_edit_own),
     db: Session = Depends(get_db),
 ):
-    cart = open_cart(db, cart_id)
-    product = db.get(Product, data.product_id)
-    if product is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
-    if not (product.is_active and db.get(Vendor, product.vendor_id).is_active):
-        raise err(422, "product_inactive", "This product is no longer available.")
-    # FR-CART-5: add to the user's existing line. A concurrent add of the same
-    # product fails on the line's unique marker (or _v); the retry then merges.
+    """Add a product to the open cart of its vendor's owner (FR-OWN-10): the client
+    never names the cart. FR-CART-5: add to the user's existing line. A concurrent
+    add of the same product fails on the line's unique marker (or _v), and a
+    concurrent owner change on the vendor check; the retry merges or re-routes."""
     for attempt in range(2):
+        product = db.get(Product, data.product_id)
+        if product is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
+        vendor = db.get(Vendor, product.vendor_id)
+        if not (product.is_active and vendor.is_active):
+            raise err(422, "product_inactive", "This product is no longer available.")
+        cart = service.route(db, vendor)
+        service.expect(cart, data.expect_cart_id)
         line = service.requester_line(db, cart.id, user.id, product.id)
         if line is None:
             line = db.add(
@@ -234,13 +259,16 @@ def add_item(
             )
         else:
             line.quantity += data.quantity
+        db.check(vendor)
         try:
             db.commit()
             break
         except (Conflict, UniqueViolation):
             if attempt:
                 raise
-    return service.item_out(db, cart, line.id, user)
+    return s.Added(
+        cart=service.cart_ref(db, cart), item=service.item_out(db, cart, line.id, user)
+    )
 
 
 @router.patch("/carts/{cart_id}/items/{item_id}", response_model=s.Item)
@@ -295,38 +323,40 @@ def _pending(db: Session, cart_id: int, item_id: int, owner: User | None = None)
 
 
 @router.post(
-    "/carts/{cart_id}/requests",
-    response_model=s.Request,
-    status_code=status.HTTP_201_CREATED,
+    "/requests", response_model=s.Requested, status_code=status.HTTP_201_CREATED
 )
 def create_request(
-    cart_id: int,
     data: s.RequestIn,
     user: User = Depends(request_create),
     db: Session = Depends(get_db),
 ):
-    cart = open_cart(db, cart_id)
-    item = CartItem(
-        cart_id=cart.id, user_id=user.id, status=ItemStatus.pending, **data.model_dump()
+    """FR-REQ-1: to the open cart of the chosen vendor's owner, or (vendor_id null,
+    "not sure") to the triage list."""
+    fields = data.model_dump(exclude={"vendor_id", "expect_cart_id"})
+    if data.vendor_id is None:
+        t = db.add(TriageRequest(id=next_id("CartItem"), user_id=user.id, **fields))
+        service.notify_submitted(db, service.resolvers(db), user, t, None)
+        db.commit()
+        return s.Requested(cart=None, request=service._request(t, user, True))
+    vendor = service.request_vendor(db, data.vendor_id)
+    cart = service.route(db, vendor)
+    service.expect(cart, data.expect_cart_id)
+    item = db.add(
+        CartItem(
+            cart_id=cart.id,
+            user_id=user.id,
+            status=ItemStatus.pending,
+            req_vendor_id=vendor.id,
+            **fields,
+        )
     )
-    db.add(item)
-    notify(
-        db,
-        user_ids_with_permission(db, "request:resolve"),
-        "request.submitted",
-        f'{user.fname} {user.lname} requested "{item.req_name}" (x{item.quantity}) in {label(cart)}.',
-        "cart",
-        cart.id,
-        data={
-            "by": f"{user.fname} {user.lname}",
-            "request": item.req_name,
-            "quantity": item.quantity,
-            "item_id": item.id,
-            "cart": label(cart),
-        },
-    )
+    db.check(vendor)
+    service.notify_submitted(db, [cart.owner_id], user, item, cart)
     db.commit()
-    return service.request_out(db, cart, item.id, user)
+    return s.Requested(
+        cart=service.cart_ref(db, cart),
+        request=service.request_out(db, cart, item.id, user),
+    )
 
 
 @router.patch("/carts/{cart_id}/requests/{item_id}", response_model=s.Request)
@@ -369,6 +399,7 @@ def resolve_request(
 ):
     for attempt in range(2):
         cart, item = _pending(db, cart_id, item_id)
+        require_run(user, cart)
         line_id = service.resolve_request(db, cart, item, data, user, request)
         try:
             db.commit()
@@ -392,8 +423,160 @@ def reject_request(
     db: Session = Depends(get_db),
 ):
     cart, item = _pending(db, cart_id, item_id)
+    require_run(user, cart)
     service.reject_request(db, cart, item, data.reason, user, request)
     db.commit()
+
+
+@router.post("/carts/{cart_id}/requests/{item_id}/route", response_model=s.Requested)
+def route_request(
+    cart_id: int,
+    item_id: int,
+    data: s.Route,
+    request: Request,
+    user: User = Depends(request_resolve),
+    db: Session = Depends(get_db),
+):
+    """FR-REQ-10: move a pending request out of one's cart to the cart of the right
+    vendor's owner, or back to the triage list (vendor_id null)."""
+    cart, item = _pending(db, cart_id, item_id)
+    require_run(user, cart)
+    requester = db.get(User, item.user_id)
+    if data.vendor_id is None:
+        t = service.to_triage(db, item)
+        db.delete(item)
+        service.log_move(db, user, item.id, cart.id, "triage", None, request)
+        service.notify_submitted(db, service.resolvers(db), requester, t, None, user)
+        db.commit()
+        return s.Requested(cart=None, request=service._request(t, requester, False))
+    vendor = service.request_vendor(db, data.vendor_id)
+    target = service.route(db, vendor)
+    if target.id == cart.id:  # another of this owner's vendors: just re-label
+        item.req_vendor_id = vendor.id
+        db.check(vendor)
+    else:
+        db.delete(item)
+        service.to_cart(db, item, vendor, target)
+        service.notify_submitted(db, [target.owner_id], requester, item, target, user)
+    service.log_move(db, user, item.id, cart.id, target.id, vendor.id, request)
+    db.commit()
+    return s.Requested(
+        cart=service.cart_ref(db, target),
+        request=service.request_out(db, target, item.id, user),
+    )
+
+
+# --- triage list ---------------------------------------------------------------------
+
+
+@router.get("/requests/triage", response_model=list[s.Request])
+def list_triage(
+    user: User = Depends(request_create),
+    db: Session = Depends(get_db),
+):
+    """Open triage requests: all for request:resolve holders, else one's own."""
+    everyone = has_permission(user, "request:resolve")
+    users = {u.id: u for u in db.all(User)}
+    return [
+        service._request(t, users[t.user_id], t.user_id == user.id)
+        for t in db.all(TriageRequest)
+        if t.status == TriageStatus.open and (everyone or t.user_id == user.id)
+    ]
+
+
+def _triage_commit(db: Session, tid: int) -> None:
+    """Commit a triage change; losing a race reports who acted first."""
+    try:
+        db.commit()
+    except Conflict:
+        db.expire()
+        t = db.get(TriageRequest, tid)
+        if t is not None and t.status != TriageStatus.open:
+            raise service.handled(db, t) from None
+        raise
+
+
+@router.patch("/requests/triage/{tid}", response_model=s.Request)
+def patch_triage(
+    tid: int,
+    data: s.RequestPatch,
+    user: User = Depends(request_create),
+    db: Session = Depends(get_db),
+):
+    t = service.open_triage(db, tid, owner=user)
+    for k, v in data.model_dump(exclude_unset=True).items():
+        setattr(t, k, v)
+    _triage_commit(db, tid)
+    return service._request(t, user, True)
+
+
+@router.delete("/requests/triage/{tid}", status_code=status.HTTP_204_NO_CONTENT)
+def withdraw_triage(
+    tid: int,
+    user: User = Depends(request_create),
+    db: Session = Depends(get_db),
+):
+    t = service.open_triage(db, tid, owner=user)
+    service.mark_handled(t, TriageStatus.withdrawn, user)
+    _triage_commit(db, tid)
+
+
+@router.post("/requests/triage/{tid}/route", response_model=s.Requested)
+def route_triage(
+    tid: int,
+    data: s.RouteFromTriage,
+    request: Request,
+    user: User = Depends(request_resolve),
+    db: Session = Depends(get_db),
+):
+    """FR-REQ-9/10: into the open cart of the chosen vendor's owner."""
+    t = service.open_triage(db, tid)
+    vendor = service.request_vendor(db, data.vendor_id)
+    cart = service.route(db, vendor)
+    service.mark_handled(t, TriageStatus.taken, user)
+    t.cart_id = cart.id
+    service.to_cart(db, t, vendor, cart)
+    service.log_move(db, user, t.id, "triage", cart.id, vendor.id, request)
+    requester = db.get(User, t.user_id)
+    if cart.owner_id != user.id:
+        service.notify_submitted(db, [cart.owner_id], requester, t, cart, user)
+    _triage_commit(db, tid)
+    return s.Requested(
+        cart=service.cart_ref(db, cart),
+        request=service.request_out(db, cart, t.id, user),
+    )
+
+
+@router.post("/requests/triage/{tid}/reject", status_code=status.HTTP_204_NO_CONTENT)
+def reject_triage(
+    tid: int,
+    data: s.Reject,
+    request: Request,
+    user: User = Depends(request_resolve),
+    db: Session = Depends(get_db),
+):
+    t = service.open_triage(db, tid)
+    service.mark_handled(t, TriageStatus.rejected, user)
+    t.reason = data.reason
+    log(
+        db,
+        user.id,
+        "request.triage_rejected",
+        "cart_item",
+        t.id,
+        after={"reason": data.reason},
+        request=request,
+    )
+    notify(
+        db,
+        [t.user_id],
+        "request.rejected",
+        f'Your request "{t.req_name}" was rejected: {data.reason}',
+        "triage",
+        t.id,
+        data={"request": t.req_name, "reason": data.reason, "cart": service.TRIAGE},
+    )
+    _triage_commit(db, tid)
 
 
 # --- checkout, summary, notes --------------------------------------------------------
@@ -484,7 +667,9 @@ def add_vendor_note(
     user: User = Depends(cart_checkout),
     db: Session = Depends(get_db),
 ):
-    if get_cart(db, cart_id).status != CartStatus.ordered:
+    cart = get_cart(db, cart_id)
+    require_run(user, cart)
+    if cart.status != CartStatus.ordered:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Notes can only be added to ordered carts."
         )

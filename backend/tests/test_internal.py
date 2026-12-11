@@ -204,7 +204,7 @@ def test_join_requires_names(bot):
 def test_pending_user_cannot_use_the_api(client, make_user):
     user = make_user(email=None, phone_number=PHONE, status=AccountStatus.pending)
     token = security.channel_token(user)  # even if one were somehow issued
-    r = TestClient(app).get("/api/v1/carts/current", headers=_bearer(token))
+    r = TestClient(app).get("/api/v1/carts/open", headers=_bearer(token))
     assert r.status_code == 401
 
 

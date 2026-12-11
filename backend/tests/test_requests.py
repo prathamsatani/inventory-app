@@ -2,15 +2,36 @@
 
 from test_carts import API, add, audits, new_cart, notes, product, vendor
 
-from src.carts.models import CartItem
+from src.carts.models import Cart, CartItem
 from src.db import Session
 from src.products.models import Product, Vendor
 
 REQ = {"req_name": "Label tape 12mm", "quantity": 4}
 
 
+class Requested:
+    """POST /requests response; .json() is the request on success (the old shape)."""
+
+    def __init__(self, r):
+        self.r, self.status_code = r, r.status_code
+
+    def json(self):
+        body = self.r.json()
+        return body["request"] if self.status_code == 201 else body
+
+
+def owned_vendor(owner_id: int) -> Vendor:
+    db = Session()
+    return next((v for v in db.all(Vendor) if v.owner_id == owner_id), None) or vendor(
+        db, owner_id=owner_id
+    )
+
+
 def _request(client, cart_id, **extra):
-    return client.post(f"{API}/carts/{cart_id}/requests", json=REQ | extra)
+    """A request routed to `cart_id` by one of its owner's vendors."""
+    owner = Session().get(Cart, cart_id).owner_id
+    body = REQ | {"vendor_id": owned_vendor(owner).id, "expect_cart_id": cart_id}
+    return Requested(client.post(f"{API}/requests", json=body | extra))
 
 
 def test_submit_request_scores_details_and_notifies_resolvers(
@@ -39,18 +60,19 @@ def test_pending_requests_are_listed_but_excluded_from_totals(
     as_user(make_user())
     add(client, cart_id, p.id, 3)
     _request(client, cart_id, req_estimated_price="100")
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert len(view["pending_requests"]) == 1
     assert view["totals"] == {"items": 3, "estimated_cost": "6.00"}
     as_user(make_user("Admin"))  # admins resolve but don't edit others' requests
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert view["pending_requests"][0]["can_edit"] is False
 
 
 def test_request_validation(client, make_user, as_user):
-    cart_id = new_cart(client, as_user, make_user("Admin"))
-    url = f"{API}/carts/{cart_id}/requests"
+    new_cart(client, as_user, make_user("Admin"))
+    url = f"{API}/requests"
     assert client.post(url, json={"quantity": 1}).status_code == 422
+    assert client.post(url, json=REQ).status_code == 422  # vendor_id is required
     assert client.post(url, json={"req_name": " ", "quantity": 1}).status_code == 422
     assert client.post(url, json={"req_name": "x", "quantity": 0}).status_code == 422
 
@@ -92,7 +114,7 @@ def test_resolve_to_existing_product_keeps_request_details(
 ):
     admin = make_user("Admin")
     cart_id = new_cart(client, as_user, admin)
-    p = product(db, price="1.25")
+    p = product(db, price="1.25", v=owned_vendor(admin.id))
     requester = as_user(make_user())
     req_id = _request(client, cart_id, req_brand="Brother").json()["id"]
     as_user(admin)
@@ -112,7 +134,7 @@ def test_resolve_to_existing_product_keeps_request_details(
     as_user(requester)
     r = client.patch(base, json={"quantity": 1})
     assert r.status_code == 409 and r.json()["error"]["code"] == "not_pending"
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert view["pending_requests"] == [] and view["totals"]["items"] == 4
 
 
@@ -157,7 +179,7 @@ def test_resolve_with_new_product_and_new_vendor(client, db, make_user, as_user)
 def test_resolve_with_new_product_for_existing_vendor(client, db, make_user, as_user):
     admin = make_user("Admin")
     cart_id = new_cart(client, as_user, admin)
-    v = vendor(db)
+    v = vendor(db, owner_id=admin.id)
     req_id = _request(client, cart_id).json()["id"]
     body = {"new_product": {"name": "Tape 9mm", "price": "2", "vendor_id": v.id}}
     url = f"{API}/carts/{cart_id}/requests/{req_id}/resolve"

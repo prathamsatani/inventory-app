@@ -17,6 +17,10 @@ class Vendor(Model):
     notes: str | None = None
     # Deactivate, never delete: archived cart items reference vendors.
     is_active: bool = True
+    # The one cart owner whose cart gets this vendor's items (FR-OWN-2); None = unowned.
+    owner_id: int | None = None
+    # Last "a member asked for an unowned vendor's product" alert (FR-OWN-8, one a day).
+    unowned_alert_at: datetime | None = None
     created_at: datetime = field(default_factory=now)
 
 

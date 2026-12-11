@@ -19,10 +19,12 @@ from src.auth.dependencies import current_user, get_db, require
 from src.auth.models import User
 from src.auth.permissions import has_permission
 from src.db import MAX_TRANSACTION, Session, UniqueViolation
+from src.products import ownership as own
 from src.products.models import Product, Vendor
 from src.products.schemas import (
     ImportResult,
     ImportRow,
+    ProductCart,
     ProductIn,
     ProductOut,
     ProductPatch,
@@ -31,7 +33,7 @@ from src.products.schemas import (
     VendorPatch,
     VendorRef,
 )
-from src.schemas import Page
+from src.schemas import Page, user_ref
 
 router = APIRouter(tags=["products"])
 
@@ -58,6 +60,8 @@ def require_any(*permissions: str):
 
 catalog_manage_or_request_resolve = require_any("catalog:manage", "request:resolve")
 catalog_manage = require("catalog:manage")
+catalog_read = require("catalog:read")
+cart_create = require("cart:create")
 
 
 def paginate(rows: list, limit: int, offset: int):
@@ -86,7 +90,9 @@ def _product_taken(db: Session, p: Product) -> bool:
     )
 
 
-def product_out(p: Product, v: Vendor) -> ProductOut:
+def product_out(p: Product, v: Vendor, carts: dict | None = None) -> ProductOut:
+    """`carts` (own.owner_carts) adds where the product goes; omitted in audit rows."""
+    cart = (carts or {}).get(v.owner_id)
     return ProductOut(
         id=p.id,
         name=p.name,
@@ -96,7 +102,31 @@ def product_out(p: Product, v: Vendor) -> ProductOut:
         sku=p.sku,
         is_active=p.is_active,
         vendor=VendorRef(id=v.id, name=v.name),
+        cart=ProductCart(**cart) if cart else None,
     )
+
+
+def vendor_out(db: Session, v: Vendor) -> VendorOut:
+    owner = db.get(User, v.owner_id) if v.owner_id else None
+    out = VendorOut.model_validate(v)
+    out.owner = user_ref(owner) if owner else None
+    return out
+
+
+def _sees_unowned(user: User) -> bool:
+    """Members never see unowned vendors or their products (FR-OWN-7)."""
+    return has_permission(user, "catalog:manage")
+
+
+def _check_owner(db: Session, owner_id: int | None) -> None:
+    if owner_id is None:
+        return
+    owner = db.get(User, owner_id)
+    if owner is None or not own.can_own(owner):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"code": "invalid_owner", "message": "That user cannot own vendors."},
+        )
 
 
 def _vendor_json(v: Vendor) -> dict:
@@ -110,10 +140,15 @@ def _get_vendor(db: Session, vendor_id: int) -> Vendor:
     return vendor
 
 
-def create_vendor(db: Session, data: VendorIn, actor: User, request: Request) -> Vendor:
+def create_vendor(
+    db: Session, data: VendorIn, actor: User, request: Request, owner_id: int | None
+) -> Vendor:
+    """`owner_id` is decided by the caller (FR-OWN-5); unowned alerts Superadmins."""
     if _vendor_taken(db, data.name):
         raise HTTPException(status.HTTP_409_CONFLICT, VENDOR_TAKEN)
-    vendor = db.add(Vendor(**data.model_dump()))
+    vendor = db.add(Vendor(**data.model_dump(exclude={"owner_id"}), owner_id=owner_id))
+    if owner_id is None:
+        own.notify_unowned(db, vendor, "created without an owner")
     log(
         db,
         actor.id,
@@ -155,23 +190,25 @@ def create_product(
 # --- vendors -------------------------------------------------------------------------
 
 
-@router.get(
-    "/vendors",
-    response_model=Page[VendorOut],
-    dependencies=[Depends(require("catalog:read"))],
-)
+@router.get("/vendors", response_model=Page[VendorOut])
 def list_vendors(
     include_inactive: bool = False,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: User = Depends(catalog_read),
     db: Session = Depends(get_db),
 ):
+    unowned = _sees_unowned(user)
     vendors = sorted(
-        (v for v in db.all(Vendor) if include_inactive or v.is_active),
+        (
+            v
+            for v in db.all(Vendor)
+            if (include_inactive or v.is_active) and (unowned or v.owner_id)
+        ),
         key=lambda v: v.name.lower(),
     )
     items, total = paginate(vendors, limit, offset)
-    return {"items": items, "total": total}
+    return {"items": [vendor_out(db, v) for v in items], "total": total}
 
 
 @router.post("/vendors", response_model=VendorOut, status_code=status.HTTP_201_CREATED)
@@ -181,9 +218,16 @@ def post_vendor(
     user: User = Depends(catalog_manage_or_request_resolve),
     db: Session = Depends(get_db),
 ):
-    vendor = create_vendor(db, data, user, request)
+    if data.owner_id is not None and not has_permission(user, "vendor:assign"):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Missing permission: vendor:assign"
+        )
+    _check_owner(db, data.owner_id)
+    vendor = create_vendor(
+        db, data, user, request, own.default_owner(user, data.owner_id)
+    )
     commit_or_409(db, VENDOR_TAKEN)
-    return vendor
+    return vendor_out(db, vendor)
 
 
 @router.patch("/vendors/{vendor_id}", response_model=VendorOut)
@@ -199,6 +243,22 @@ def patch_vendor(
     changes = data.model_dump(exclude_unset=True)
     if "name" in changes and _vendor_taken(db, changes["name"], vendor.id):
         raise HTTPException(status.HTTP_409_CONFLICT, VENDOR_TAKEN)
+    if "owner_id" in changes:  # FR-ADM-10
+        if not has_permission(user, "vendor:assign"):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, "Missing permission: vendor:assign"
+            )
+        owner_id = changes.pop("owner_id")
+        _check_owner(db, owner_id)
+        own.set_owner(
+            db,
+            vendor,
+            owner_id,
+            user,
+            request,
+            "vendor.owner_changed",
+            f"made unowned by {user.fname} {user.lname}",
+        )
     for k, v in changes.items():
         setattr(vendor, k, v)
     log(
@@ -212,53 +272,98 @@ def patch_vendor(
         request=request,
     )
     commit_or_409(db, VENDOR_TAKEN)
-    return vendor
+    return vendor_out(db, vendor)
+
+
+@router.post("/vendors/{vendor_id}/claim", response_model=VendorOut)
+def claim_vendor(
+    vendor_id: int,
+    request: Request,
+    user: User = Depends(cart_create),
+    db: Session = Depends(get_db),
+):
+    """Take an unowned vendor (FR-OWN-3)."""
+    vendor = _get_vendor(db, vendor_id)
+    if vendor.owner_id == user.id:
+        return vendor_out(db, vendor)
+    if vendor.owner_id is not None or not vendor.is_active:
+        raise own.err(
+            409, "vendor_owned", "That vendor already has an owner or is inactive."
+        )
+    own.set_owner(db, vendor, user.id, user, request, "vendor.claimed", "")
+    db.commit()  # conditional on the vendor's _v: a concurrent claim fails
+    return vendor_out(db, vendor)
+
+
+@router.post("/vendors/{vendor_id}/release", response_model=VendorOut)
+def release_vendor(
+    vendor_id: int,
+    request: Request,
+    user: User = Depends(cart_create),
+    db: Session = Depends(get_db),
+):
+    """Give up one's own vendor (FR-OWN-3); refused while it is in one's open cart."""
+    vendor = _get_vendor(db, vendor_id)
+    if vendor.owner_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You do not own this vendor.")
+    own.set_owner(
+        db,
+        vendor,
+        None,
+        user,
+        request,
+        "vendor.released",
+        f"released by {user.fname} {user.lname}",
+    )
+    db.commit()
+    return vendor_out(db, vendor)
 
 
 # --- products ------------------------------------------------------------------------
 
 
-@router.get(
-    "/products",
-    response_model=Page[ProductOut],
-    dependencies=[Depends(require("catalog:read"))],
-)
+@router.get("/products", response_model=Page[ProductOut])
 def list_products(
     q: str | None = None,
     vendor_id: int | None = None,
     include_inactive: bool = False,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: User = Depends(catalog_read),
     db: Session = Depends(get_db),
 ):
-    vendors = {v.id: v for v in db.all(Vendor)}
+    unowned = _sees_unowned(user)
+    vendors = {v.id: v for v in db.all(Vendor) if unowned or v.owner_id}
     needle = q.casefold() if q else None
     rows = sorted(
         (
             (p, vendors[p.vendor_id])
             for p in db.all(Product)
-            if (not needle or needle in p.name.casefold())
+            if p.vendor_id in vendors
+            and (not needle or needle in p.name.casefold())
             and (vendor_id is None or p.vendor_id == vendor_id)
             and (include_inactive or (p.is_active and vendors[p.vendor_id].is_active))
         ),
         key=lambda pv: (pv[0].name.lower(), pv[0].id),
     )
     page, total = paginate(rows, limit, offset)
-    return {"items": [product_out(p, v) for p, v in page], "total": total}
+    carts = own.owner_carts(db)
+    return {"items": [product_out(p, v, carts) for p, v in page], "total": total}
 
 
-@router.get(
-    "/products/{product_id}",
-    response_model=ProductOut,
-    dependencies=[Depends(require("catalog:read"))],
-)
-def get_product(product_id: int, db: Session = Depends(get_db)):
+@router.get("/products/{product_id}", response_model=ProductOut)
+def get_product(
+    product_id: int,
+    user: User = Depends(catalog_read),
+    db: Session = Depends(get_db),
+):
     """One product, including inactive ones (is_active says so): the bot uses it for
-    confirmation previews (FR-BOT-3)."""
+    confirmation previews (FR-BOT-3). `cart` says where it goes (FR-CART-13)."""
     product = db.get(Product, product_id)
-    if product is None:
+    vendor = product and _get_vendor(db, product.vendor_id)
+    if product is None or (vendor.owner_id is None and not _sees_unowned(user)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
-    return product_out(product, _get_vendor(db, product.vendor_id))
+    return product_out(product, vendor, own.owner_carts(db))
 
 
 @router.post(
@@ -272,7 +377,7 @@ def post_product(
 ):
     product, vendor = create_product(db, data, user, request)
     commit_or_409(db, PRODUCT_TAKEN)
-    return product_out(product, vendor)
+    return product_out(product, vendor, own.owner_carts(db))
 
 
 @router.patch("/products/{product_id}", response_model=ProductOut)
@@ -313,7 +418,7 @@ def patch_product(
         request=request,
     )
     commit_or_409(db, PRODUCT_TAKEN)
-    return after
+    return product_out(product, vendor, own.owner_carts(db))
 
 
 IMPORT_FIELDS = ("name", "vendor", "price", "weight", "url", "sku")
@@ -365,7 +470,13 @@ def import_products(
             continue
         vendor = vendors.get(row.vendor.lower())
         if vendor is None:
-            vendor = vendors[row.vendor.lower()] = db.add(Vendor(name=row.vendor))
+            owner_id = own.default_owner(user, None)  # FR-OWN-5
+            vendor = vendors[row.vendor.lower()] = db.add(
+                Vendor(name=row.vendor, owner_id=owner_id)
+            )
+            if owner_id is None:
+                own.notify_unowned(db, vendor, "created by a CSV import")
+                pending += 3  # ponytail: assumes <= 3 Superadmins to notify
             vendors_created += 1
             pending += 2  # item + unique marker
         elif not vendor.is_active:

@@ -26,6 +26,7 @@ class UserAdmin(BaseModel):
     lname: str
     contact_number: str | None
     region: str | None
+    cart_label: str | None = None  # FR-OWN-4
     status: AccountStatus
     is_active: bool  # status == "active"
     created_at: datetime
@@ -64,6 +65,7 @@ class ProfileUpdate(BaseModel):
     lname: str = Name
     contact_number: str | None = Field(None, max_length=20)
     region: str | None = Field(None, max_length=50)
+    cart_label: str | None = Field(None, max_length=40)  # FR-OWN-4
 
 
 class AdminUserUpdate(ProfileUpdate):

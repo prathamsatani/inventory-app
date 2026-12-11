@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import pytest
 from test_carts import API, add, audits, new_cart, notes, product, vendor
+from test_requests import _request
 
 from src.carts import service
 from src.carts.models import CartItem
@@ -29,9 +30,7 @@ def test_empty_cart_cannot_be_checked_out(client, make_user, as_user):
 def test_pending_requests_block_checkout(client, db, make_user, as_user):
     cart_id = new_cart(client, as_user, make_user("Admin"))
     add(client, cart_id, product(db).id)
-    client.post(
-        f"{API}/carts/{cart_id}/requests", json={"req_name": "x", "quantity": 1}
-    )
+    assert _request(client, cart_id).status_code == 201
     r = _checkout(client, cart_id)
     assert r.status_code == 409 and r.json()["error"]["code"] == "requests_pending"
 
@@ -74,9 +73,7 @@ def test_checkout_summary_aggregates_across_users(client, db, make_user, as_user
     ]  # fmt: skip
     assert b["subtotal"] == "5.00"
     assert audits(db, "cart.checkout", cart_id)[0].actor_id == admin.id
-    (note,) = notes(db, general.id, "cart.checked_out")
-    assert note.data["total"] == "192.50"  # WhatsApp template parameters
-    assert note.data["by"] == f"{admin.fname} {admin.lname}"
+    assert not notes(db, general.id, "cart.checked_out")  # FR-NOT-1 suspended
     view = client.get(f"{API}/carts/{cart_id}").json()
     assert view["ordered_by"]["id"] == admin.id
     assert all(not i["can_edit"] for g in view["vendors"] for i in g["items"])
@@ -114,16 +111,15 @@ def test_writes_after_checkout_are_rejected(client, db, make_user, as_user):
     _checkout(client, cart_id)
     item_url = f"{API}/carts/{cart_id}/items/{item_id}"
     for r in (
-        add(client, cart_id, p.id),
         client.patch(item_url, json={"quantity": 5}),
         client.delete(item_url),
-        client.post(
-            f"{API}/carts/{cart_id}/requests", json={"req_name": "x", "quantity": 1}
-        ),
         client.post(f"{API}/carts/{cart_id}/cancel"),
     ):
         assert r.status_code == 409 and r.json()["error"]["code"] == "cart_closed"
-    assert client.get(f"{API}/carts/current").status_code == 404
+    # Routed additions find no open cart for the vendor's owner any more.
+    for r in (add(client, cart_id, p.id), _request(client, cart_id)):
+        assert r.status_code == 409 and r.json()["error"]["code"] == "cart_not_open"
+    assert client.get(f"{API}/carts/open").json() == []
 
 
 def test_summary_csv_and_vendor_filter(client, db, make_user, as_user):
@@ -229,4 +225,4 @@ def test_insert_after_checkout_is_rejected_not_lost(client, db, make_user, as_us
     with pytest.raises(GuardViolation):
         other.commit()
     assert p2.id not in {i.product_id for i in Session().all(CartItem, cart_id)}
-    assert add(client, cart_id, p2.id).json()["error"]["code"] == "cart_closed"
+    assert add(client, cart_id, p2.id).json()["error"]["code"] == "cart_not_open"

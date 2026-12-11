@@ -1,5 +1,5 @@
 from dataclasses import field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 
@@ -20,9 +20,11 @@ class ItemStatus(StrEnum):
 @entity
 class Cart(Model):
     pk = "CART"
-    # At most one open cart (D-1): a marker exists only while status is open.
+    # At most one open cart per owner (D-21): a marker exists only while open.
     unique = {  # noqa: RUF012
-        "one_open_cart": lambda c: "open" if c.status == CartStatus.open else None
+        "one_open_cart_per_owner": lambda c: (
+            str(c.owner_id) if c.status == CartStatus.open else None
+        )
     }
     # Ordered and cancelled carts never change again (was the carts_guard trigger).
     frozen_unless = {"status": CartStatus.open}  # noqa: RUF012
@@ -30,6 +32,7 @@ class Cart(Model):
     title: str | None = None
     target_date: date | None = None
     status: CartStatus = CartStatus.open
+    owner_id: int  # the cart owner (Admin); its lines are for vendors they own
     created_by: int
     created_at: datetime = field(default_factory=now)
     ordered_by: int | None = None
@@ -66,7 +69,7 @@ class CartItem(Model):
     req_description: str | None = None
     req_brand: str | None = None
     req_url: str | None = None
-    req_preferred_vendor: str | None = None
+    req_vendor_id: int | None = None  # the vendor the request was routed by (FR-REQ-1)
     req_estimated_price: Decimal | None = None
     req_notes: str | None = None
     resolved_by: int | None = None
@@ -80,6 +83,48 @@ class CartItem(Model):
 
     added_at: datetime = field(default_factory=now)
     updated_at: datetime = field(default_factory=now)
+
+
+TRIAGE_RETENTION = timedelta(days=180)
+
+
+class TriageStatus(StrEnum):
+    open = "open"
+    taken = "taken"  # routed into a cart (cart_id says which)
+    rejected = "rejected"
+    withdrawn = "withdrawn"
+
+
+@entity
+class TriageRequest(Model):
+    """An item request whose requester was not sure of the vendor (FR-REQ-9). It is in
+    no cart until a cart owner routes it. Ids come from the CartItem counter, so the
+    request keeps its id when it becomes a cart line. Kept after handling so a late
+    second action can be told who acted; maintenance deletes old handled rows."""
+
+    pk = "TRIAGE"
+    id: int | None = None
+    user_id: int
+    quantity: int
+    status: TriageStatus = TriageStatus.open
+    req_name: str
+    req_description: str | None = None
+    req_brand: str | None = None
+    req_url: str | None = None
+    req_estimated_price: Decimal | None = None
+    req_notes: str | None = None
+    handled_by: int | None = None
+    handled_at: datetime | None = None
+    cart_id: int | None = None
+    reason: str | None = None
+    created_at: datetime = field(default_factory=now)
+    updated_at: datetime = field(default_factory=now)
+
+    def extra(self) -> dict:
+        # Handled rows expire by DynamoDB TTL after 180 days, like notifications.
+        if self.status == TriageStatus.open or self.handled_at is None:
+            return {}
+        return {"expires_at": int((self.handled_at + TRIAGE_RETENTION).timestamp())}
 
 
 @entity

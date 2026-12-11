@@ -14,7 +14,7 @@ def test_seeded_roles_inherit_permissions(make_user):
     assert "cart:edit_own" in general and "cart:checkout" not in general
     assert general < admin and "catalog:manage" in admin
     assert "user:approve" in admin  # v0.2: Admins approve join requests
-    assert admin < superadmin and len(superadmin) == 18
+    assert admin < superadmin and len(superadmin) == 20
 
 
 def test_as_user_authenticates_requests(client, make_user, as_user):
@@ -23,7 +23,7 @@ def test_as_user_authenticates_requests(client, make_user, as_user):
 
 
 def _open_cart(db, user):
-    cart = db.add(Cart(created_by=user.id))
+    cart = db.add(Cart(owner_id=user.id, created_by=user.id))
     db.commit()
     return cart
 
@@ -54,10 +54,12 @@ def test_a_closed_cart_cannot_change(db, make_user):
 def test_one_open_cart_and_unique_lines(db, make_user):
     u = make_user("Admin")
     cart = _open_cart(db, u)
-    db.add(Cart(created_by=u.id))
+    db.add(Cart(owner_id=u.id, created_by=u.id))
     with pytest.raises(UniqueViolation) as exc:
         db.commit()
-    assert exc.value.constraint == "one_open_cart"
+    assert exc.value.constraint == "one_open_cart_per_owner"
+    db.rollback()
+    _open_cart(db, make_user("Admin"))  # another owner may have one open too
     for _ in range(2):
         db.add(CartItem(cart_id=cart.id, user_id=u.id, product_id=5, quantity=1))
     with pytest.raises(UniqueViolation):
