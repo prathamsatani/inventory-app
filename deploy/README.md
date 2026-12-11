@@ -65,6 +65,9 @@ Then:
    uv run python -m src.cli init
    uv run python -m src.cli create-superadmin --email … --fname … --lname … --phone +1…
    ```
+   With `APP_ENV=production` also export `JWT_SECRET` (the `JwtSecret` value). The
+   password is asked twice; run it in a real terminal. Forgotten password:
+   `uv run python -m src.cli set-password --email …` (signs out all sessions).
 3. **Meta webhook:** callback URL = the `WebhookUrl` output, verify token =
    `WaVerifyToken`, subscribe to **messages**.
 4. Check: the console loads at `ConsoleUrl`; `ConsoleUrl/api/v1/internal/identify`

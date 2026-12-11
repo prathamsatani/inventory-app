@@ -4,8 +4,11 @@ uv run python -m src.cli init
     Create the tables (DynamoDB Local only; on AWS they come from template.yaml)
     and seed roles and permissions. Idempotent.
 uv run python -m src.cli create-superadmin --email E --fname F --lname L [--phone P]
-    Password from $SUPERADMIN_PASSWORD, else prompted. --phone (E.164) lets the
-    Superadmin use the WhatsApp bot too.
+    Password from $SUPERADMIN_PASSWORD, else prompted twice. --phone (E.164) lets
+    the Superadmin use the WhatsApp bot too.
+uv run python -m src.cli set-password --email E
+    Reset a console user's password (same sources as above) and sign out all of
+    their sessions.
 uv run python -m src.cli maintenance
     Nightly: expire join requests pending 14 days (FR-ONB-10). Notifications older
     than 180 days are removed by DynamoDB TTL. On AWS: maintenance_handler.
@@ -89,6 +92,35 @@ def init() -> None:
     print("Roles and permissions ready.")
 
 
+def _read_credentials(email: str) -> ConsoleCredentials:
+    """$SUPERADMIN_PASSWORD, else prompt twice; validated like console setup."""
+    password = os.environ.get("SUPERADMIN_PASSWORD")
+    if not password:
+        password = getpass.getpass("Password: ")
+        if getpass.getpass("Confirm password: ") != password:
+            sys.exit("Passwords do not match.")
+    try:
+        # Same rules as console setup (length, not equal to email).
+        return ConsoleCredentials(email=email, password=password)
+    except ValidationError as e:
+        # Not str(e): that would echo the password back.
+        sys.exit("; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
+
+
+def set_password(email: str) -> None:
+    db = Session()
+    email = email.strip().lower()
+    user = next((u for u in db.all(User) if u.email and u.email.lower() == email), None)
+    if user is None:
+        sys.exit(f"No user with email {email}.")
+    body = _read_credentials(email)
+    user.hashed_password = hash_password(body.password)
+    user.token_version += 1  # signs out every existing session
+    audit.log(db, None, "user.password_reset_cli", "user", user.id)
+    db.commit()
+    print(f"Password updated for {email}.")
+
+
 def create_superadmin(
     email: str, fname: str, lname: str, phone: str | None = None
 ) -> None:
@@ -98,13 +130,7 @@ def create_superadmin(
         phone = normalize_phone(phone) if phone else None
     except ValueError as e:
         sys.exit(f"phone: {e}")
-    password = os.environ.get("SUPERADMIN_PASSWORD") or getpass.getpass("Password: ")
-    try:
-        # Same rules as console setup (length, not equal to email).
-        body = ConsoleCredentials(email=email, password=password)
-    except ValidationError as e:
-        # Not str(e): that would echo the password back.
-        sys.exit("; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
+    body = _read_credentials(email)
     db = Session()
     email = body.email.lower()
     if _user_exists(db, email):
@@ -222,6 +248,8 @@ def main(argv: list[str] | None = None) -> None:
     sa.add_argument("--fname", required=True)
     sa.add_argument("--lname", required=True)
     sa.add_argument("--phone", help="WhatsApp number in E.164 form, e.g. +15551234567")
+    sp = sub.add_parser("set-password", help="reset a console user's password")
+    sp.add_argument("--email", required=True)
     sub.add_parser("init", help="create local tables and seed roles")
     sub.add_parser("maintenance", help="nightly clean-up")
     sub.add_parser("seed-demo", help="load idempotent demo users and catalog")
@@ -230,6 +258,8 @@ def main(argv: list[str] | None = None) -> None:
         init()
     elif args.command == "create-superadmin":
         create_superadmin(args.email, args.fname, args.lname, args.phone)
+    elif args.command == "set-password":
+        set_password(args.email)
     elif args.command == "maintenance":
         maintenance()
     else:
