@@ -189,3 +189,11 @@ async def test_join_request_template_carries_approve_deny_payloads(deps):
         ["Priya Shah", NEW],
         ["approve:2", "deny:2"],
     )
+
+
+async def test_vendor_unowned_template_carries_vendor_and_reason(deps):
+    deps.wa.approved.add("vendor_unowned")
+    item = _item("vendor.unowned", data={"vendor": "Costco", "why": "released"})
+    await Dispatcher(deps).deliver(item)
+    [sent] = deps.wa.sent
+    assert sent.template == ("vendor_unowned", ["Costco", "released"], [])
