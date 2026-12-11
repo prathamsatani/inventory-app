@@ -6,19 +6,27 @@ import { formatMoney } from "@/lib/format";
 import { useSubmit } from "@/lib/useSubmit";
 import { Button, Dialog, EmptyState, ErrorState, FormError, Input, Select, Spinner, Tabs, Textarea, useToast } from "@/components/ui";
 
-type Props = { cartId: number; request: ItemRequest | null; onClose: () => void; onDone: () => void };
+/** cartId null: a request on the triage list (reject only). ownerId: the cart's owner, whose shops a
+ * request can be resolved to (anything else is wrong_owner: move it instead). */
+type Props = { cartId: number | null; ownerId?: number; request: ItemRequest | null; onClose: () => void; onDone: () => void };
 
 function stale(e: unknown) {
-  return e instanceof ApiError && (e.code === "cart_closed" || e.code === "not_pending" || e.status === 404);
+  return e instanceof ApiError && (e.code === "cart_closed" || e.code === "not_pending" || e.code === "already_handled" || e.status === 404);
 }
 
-function Existing({ cartId, request, onClose, onDone }: Props & { request: ItemRequest }) {
+/** The stale-request toast: already_handled carries who acted (FR-REQ-9). */
+function staleMessage(e: unknown) {
+  return e instanceof ApiError && e.code === "already_handled" ? e.message : "This request was already handled or the cart closed.";
+}
+
+function Existing({ cartId, ownerId, request, onClose, onDone }: Props & { request: ItemRequest }) {
   const toast = useToast();
   const { busy, error, run } = useSubmit();
   const [draft, setDraft] = useState(request.req_name);
   const [q, setQ] = useState(request.req_name);
   const [pick, setPick] = useState<number | null>(null);
-  const { data, error: loadErr, isLoading, mutate } = useApi<Page<Product>>(`/products${qs({ q, limit: 20 })}`);
+  const { data, error: loadErr, isLoading, mutate } = useApi<Page<Product>>(`/products${qs({ q, limit: 50 })}`);
+  const items = data?.items.filter((p) => p.cart?.owner.id === ownerId) ?? [];
   return (
     <div className="space-y-3">
       <form
@@ -41,12 +49,12 @@ function Existing({ cartId, request, onClose, onDone }: Props & { request: ItemR
         <Spinner />
       ) : loadErr ? (
         <ErrorState error={loadErr} onRetry={() => mutate()} />
-      ) : !data?.items.length ? (
-        <EmptyState title="No matching products">Try another search, or create a new product.</EmptyState>
+      ) : !items.length ? (
+        <EmptyState title="No matching products in this cart’s shops">Try another search, create a new product, or move the request to another cart.</EmptyState>
       ) : (
         <fieldset className="max-h-60 divide-y divide-border overflow-y-auto rounded-lg border border-border">
           <legend className="sr-only">Matching products</legend>
-          {data.items.map((p) => (
+          {items.map((p) => (
             <label key={p.id} className="flex cursor-pointer items-center gap-3 p-2 text-sm">
               <input type="radio" name="product" checked={pick === p.id} onChange={() => setPick(p.id)} />
               <span className="flex-1">
@@ -70,7 +78,7 @@ function Existing({ cartId, request, onClose, onDone }: Props & { request: ItemR
                 await api.post(`/carts/${cartId}/requests/${request.id}/resolve`, { product_id: pick });
               } catch (e) {
                 if (stale(e)) {
-                  toast("This request was already handled or the cart closed.", true);
+                  toast(staleMessage(e), true);
                   onDone();
                   onClose();
                   return;
@@ -94,7 +102,7 @@ function Existing({ cartId, request, onClose, onDone }: Props & { request: ItemR
 
 const NEW_VENDOR = "new";
 
-function NewProduct({ cartId, request, onClose, onDone }: Props & { request: ItemRequest }) {
+function NewProduct({ cartId, ownerId, request, onClose, onDone }: Props & { request: ItemRequest }) {
   const toast = useToast();
   const { busy, error, fields, run } = useSubmit();
   const vendors = useApi<Page<Vendor>>("/vendors?limit=200");
@@ -104,8 +112,8 @@ function NewProduct({ cartId, request, onClose, onDone }: Props & { request: Ite
     weight: "",
     url: request.req_url ?? "",
     sku: "",
-    vendor: "",
-    v_name: request.req_preferred_vendor ?? "",
+    vendor: request.req_vendor_id ? String(request.req_vendor_id) : "",
+    v_name: "",
     v_email: "",
     v_phone: "",
     v_web: "",
@@ -113,7 +121,8 @@ function NewProduct({ cartId, request, onClose, onDone }: Props & { request: Ite
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.value });
   if (vendors.isLoading) return <Spinner />;
   if (vendors.error) return <ErrorState error={vendors.error} onRetry={() => vendors.mutate()} />;
-  const vendor = f.vendor || (vendors.data?.items.length ? String(vendors.data.items[0].id) : NEW_VENDOR);
+  const own = vendors.data?.items.filter((v) => v.is_active && v.owner?.id === ownerId) ?? [];
+  const vendor = (own.some((v) => String(v.id) === f.vendor) && f.vendor) || (own.length ? String(own[0].id) : NEW_VENDOR);
   const isNew = vendor === NEW_VENDOR;
   return (
     <form
@@ -145,7 +154,7 @@ function NewProduct({ cartId, request, onClose, onDone }: Props & { request: Ite
             await api.post(`/carts/${cartId}/requests/${request.id}/resolve`, body);
           } catch (err) {
             if (stale(err)) {
-              toast("This request was already handled or the cart closed.", true);
+              toast(staleMessage(err), true);
               onDone();
               onClose();
               return;
@@ -168,7 +177,7 @@ function NewProduct({ cartId, request, onClose, onDone }: Props & { request: Ite
         <Input label="SKU (optional)" value={f.sku} onChange={set("sku")} error={fields["new_product.sku"] ?? fields.sku} />
       </div>
       <Select label="Vendor" value={vendor} onChange={set("vendor")}>
-        {vendors.data?.items.map((v) => (
+        {own.map((v) => (
           <option key={v.id} value={v.id}>
             {v.name}
           </option>
@@ -243,10 +252,11 @@ function RejectBody({ cartId, request, onClose, onDone }: Props & { request: Ite
         e.preventDefault();
         const ok = await run(async () => {
           try {
-            await api.post(`/carts/${cartId}/requests/${request.id}/reject`, { reason: reason.trim() });
+            const base = cartId === null ? `/requests/triage/${request.id}` : `/carts/${cartId}/requests/${request.id}`;
+            await api.post(`${base}/reject`, { reason: reason.trim() });
           } catch (err) {
             if (stale(err)) {
-              toast("This request was already handled or the cart closed.", true);
+              toast(staleMessage(err), true);
               return;
             }
             throw err;

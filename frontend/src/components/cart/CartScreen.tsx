@@ -1,7 +1,8 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
-import { ApiError, api, useCurrentCart } from "@/lib/api/client";
+import type { KeyedMutator } from "swr";
+import { ApiError, api, useOpenCarts } from "@/lib/api/client";
 import type { CartItem, CartView, ItemRequest } from "@/lib/api/types";
 import { formatDate, formatMoney } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -10,13 +11,72 @@ import { AddItemDialog } from "./AddItemDialog";
 import { RequestForm } from "./RequestForm";
 import { VendorGroup } from "./VendorGroup";
 
-/** Open cart. `initial` is the server-rendered CartView (null if none/unavailable); polls every 5 s. */
-export function CartScreen({ initial }: { initial: CartView | null }) {
-  const { me, can } = useSession();
-  const toast = useToast();
-  const { data: cart, error, isLoading, mutate } = useCurrentCart({ fallbackData: initial });
+/** The open carts, one section each. `initial` is the server-rendered list (null if unavailable); polls every 5 s. */
+export function CartScreen({ initial }: { initial: CartView[] | null }) {
+  const { can } = useSession();
+  const { data: carts, error, isLoading, mutate } = useOpenCarts(initial ? { fallbackData: initial } : undefined);
   const [mineOnly, setMineOnly] = useState(false);
   const [adding, setAdding] = useState(false);
+
+  if (error && !carts) return <ErrorState error={error} onRetry={() => mutate()} />;
+  if (isLoading && carts === undefined) return <Spinner />;
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <h1 className="text-2xl font-bold">Open carts</h1>
+        {can("cart:edit_own") && !!carts?.length && <Button onClick={() => setAdding(true)}>Add item</Button>}
+      </div>
+      {!carts?.length ? (
+        <EmptyState title="There is no open cart right now">
+          {can("cart:create") ? (
+            <Link href="/admin/cart" className="underline">
+              Open your cart
+            </Link>
+          ) : (
+            "Carts are opened by the Admins who run them."
+          )}
+          <div className="mt-3">
+            <Link href="/history" className="underline">
+              Browse past orders
+            </Link>
+          </div>
+        </EmptyState>
+      ) : (
+        <>
+          <p className="text-sm text-muted">Each item goes to the cart of the Admin who looks after its shop.</p>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={mineOnly} onChange={(e) => setMineOnly(e.target.checked)} />
+            My items only
+          </label>
+          {carts.map((c) => (
+            <CartSection key={c.id} cart={c} carts={carts} mutate={mutate} mineOnly={mineOnly} />
+          ))}
+        </>
+      )}
+      <AddItemDialog
+        open={adding}
+        onClose={() => setAdding(false)}
+        onChanged={async () => {
+          await mutate();
+        }}
+      />
+    </div>
+  );
+}
+
+function CartSection({
+  cart,
+  carts,
+  mutate,
+  mineOnly,
+}: {
+  cart: CartView;
+  carts: CartView[];
+  mutate: KeyedMutator<CartView[]>;
+  mineOnly: boolean;
+}) {
+  const { me, can } = useSession();
+  const toast = useToast();
   const [removing, setRemoving] = useState<CartItem | null>(null);
   const [editing, setEditing] = useState<ItemRequest | null>(null);
   const [withdrawing, setWithdrawing] = useState<ItemRequest | null>(null);
@@ -28,26 +88,6 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
     return mutate();
   }
 
-  if (error && !cart) return <ErrorState error={error} onRetry={() => mutate()} />;
-  if (isLoading && cart === undefined) return <Spinner />;
-  if (!cart)
-    return (
-      <EmptyState title="There is no open cart right now">
-        {can("cart:create") ? (
-          <Link href="/admin/cart" className="underline">
-            Start a new cart
-          </Link>
-        ) : (
-          "You will be notified when a new cart opens."
-        )}
-        <div className="mt-3">
-          <Link href="/history" className="underline">
-            Browse past orders
-          </Link>
-        </div>
-      </EmptyState>
-    );
-
   const mine = (o: { owner: { id: number } }) => !mineOnly || o.owner.id === me.id;
   const groups = cart.vendors.map((g) => ({ ...g, items: g.items.filter(mine) })).filter((g) => g.items.length);
   const pending = cart.pending_requests.filter(mine);
@@ -55,14 +95,15 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
   async function setQty(item: CartItem, quantity: number) {
     if (quantity < 1) return;
     try {
-      await mutate(api.patch(`/carts/${cart!.id}/items/${item.id}`, { quantity }).then(() => undefined), {
-        optimisticData: {
-          ...cart!,
-          vendors: cart!.vendors.map((g) => ({
-            ...g,
-            items: g.items.map((i) => (i.id === item.id ? { ...i, quantity } : i)),
-          })),
-        },
+      const changed = {
+        ...cart,
+        vendors: cart.vendors.map((g) => ({
+          ...g,
+          items: g.items.map((i) => (i.id === item.id ? { ...i, quantity } : i)),
+        })),
+      };
+      await mutate(api.patch(`/carts/${cart.id}/items/${item.id}`, { quantity }).then(() => undefined), {
+        optimisticData: carts.map((c) => (c.id === cart.id ? changed : c)),
         rollbackOnError: true,
         populateCache: false,
         revalidate: true,
@@ -96,16 +137,15 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
     );
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h1 className="text-2xl font-bold">{cart.title ?? "Open cart"}</h1>
-          <p className="text-sm text-muted">
-            Started by {cart.created_by.name}
-            {cart.target_date && ` · target ${formatDate(cart.target_date)}`}
-          </p>
-        </div>
-        {can("cart:edit_own") && <Button onClick={() => setAdding(true)}>Add item</Button>}
+    <section aria-labelledby={`cart-${cart.id}-h`} className="space-y-4 rounded-lg border border-border p-4">
+      <div>
+        <h2 id={`cart-${cart.id}-h`} className="text-xl font-bold">
+          {cart.title ?? "Open cart"}
+        </h2>
+        <p className="text-sm text-muted">
+          Run by {cart.owner.id === me.id ? "you" : cart.owner.name}
+          {cart.target_date && ` · target ${formatDate(cart.target_date)}`}
+        </p>
       </div>
 
       <div aria-live="polite" className="rounded-lg border border-border bg-surface p-3 text-sm">
@@ -129,11 +169,6 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
         <p className="mt-1 text-xs text-muted">Totals exclude pending requests.</p>
       </div>
 
-      <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={mineOnly} onChange={(e) => setMineOnly(e.target.checked)} />
-        My items only
-      </label>
-
       {groups.length === 0 ? (
         <EmptyState title={mineOnly ? "You have no items in this cart" : "This cart is empty"}>
           {can("cart:edit_own") && "Use “Add item” to get started."}
@@ -146,10 +181,10 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
         </div>
       )}
 
-      <section aria-labelledby="pending-h" className="space-y-2">
-        <h2 id="pending-h" className="text-lg font-semibold">
+      <div className="space-y-2">
+        <h3 className="text-lg font-semibold">
           Pending review
-        </h2>
+        </h3>
         {pending.length === 0 ? (
           <p className="text-sm text-muted">No pending requests.</p>
         ) : (
@@ -180,16 +215,8 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
             ))}
           </ul>
         )}
-      </section>
+      </div>
 
-      <AddItemDialog
-        open={adding}
-        cartId={cart.id}
-        onClose={() => setAdding(false)}
-        onChanged={async () => {
-          await mutate();
-        }}
-      />
       <ConfirmDialog
         open={!!removing}
         title="Remove item"
@@ -245,6 +272,6 @@ export function CartScreen({ initial }: { initial: CartView | null }) {
           />
         )}
       </Dialog>
-    </div>
+    </section>
   );
 }

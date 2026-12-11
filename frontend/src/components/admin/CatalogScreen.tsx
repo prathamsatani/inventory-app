@@ -1,8 +1,9 @@
 "use client";
 import { useState } from "react";
 import { api, qs, useApi } from "@/lib/api/client";
-import type { ImportResult, Page, Product, Vendor } from "@/lib/api/types";
+import type { ImportResult, Page, Product, Role, UserAdmin, Vendor } from "@/lib/api/types";
 import { formatMoney } from "@/lib/format";
+import { useSession } from "@/lib/session";
 import { useSubmit } from "@/lib/useSubmit";
 import { Button, ConfirmDialog, Dialog, EmptyState, ErrorState, FormError, Input, Select, Table, Tabs, Td, Th, useToast } from "@/components/ui";
 import { Loading, PAGE_SIZE, Pager } from "./Pager";
@@ -298,6 +299,20 @@ function VendorsTab() {
   const [editing, setEditing] = useState<Vendor | "new" | null>(null);
   const [deactivating, setDeactivating] = useState<Vendor | null>(null);
   const { data, error, isLoading, mutate } = useApi<Page<Vendor>>("/vendors?include_inactive=true&limit=200");
+  // vendor:assign holders (Superadmins) pick any active user whose role holds cart:create (FR-ADM-10).
+  const assign = useSession().can("vendor:assign");
+  const users = useApi<Page<UserAdmin>>(assign ? "/users?is_active=true&limit=200" : null);
+  const roles = useApi<Role[]>(assign ? "/roles" : null);
+  const owners = users.data?.items.filter((u) => roles.data?.find((r) => r.id === u.role.id)?.effective_permissions.includes("cart:create")) ?? [];
+  async function setOwner(v: Vendor, owner_id: number | null) {
+    try {
+      await api.patch(`/vendors/${v.id}`, { owner_id });
+      toast(owner_id ? "Owner changed" : "Vendor is now unowned");
+      await mutate();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Something went wrong", true);
+    }
+  }
   async function setActive(v: Vendor, is_active: boolean) {
     try {
       await api.patch(`/vendors/${v.id}`, { is_active });
@@ -324,6 +339,7 @@ function VendorsTab() {
             <tr>
               <Th>Name</Th>
               <Th>Contact</Th>
+              <Th>Owner</Th>
               <Th>Status</Th>
               <Th>
                 <span className="sr-only">Actions</span>
@@ -335,6 +351,26 @@ function VendorsTab() {
               <tr key={v.id}>
                 <Td>{v.name}</Td>
                 <Td>{[v.contact_email, v.phone].filter(Boolean).join(" · ") || "—"}</Td>
+                <Td>
+                  {assign ? (
+                    <select
+                      aria-label={`Owner of ${v.name}`}
+                      className="rounded-md border border-border bg-surface px-2 py-1 text-sm"
+                      value={v.owner?.id ?? ""}
+                      onChange={(e) => setOwner(v, e.target.value ? Number(e.target.value) : null)}
+                    >
+                      <option value="">Unowned</option>
+                      {v.owner && !owners.some((u) => u.id === v.owner!.id) && <option value={v.owner.id}>{v.owner.name}</option>}
+                      {owners.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.fname} {u.lname}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    (v.owner?.name ?? <span className="text-warning-fg">Unowned</span>)
+                  )}
+                </Td>
                 <Td>{v.is_active ? "Active" : "Inactive"}</Td>
                 <Td className="whitespace-nowrap text-right">
                   <Button variant="ghost" className="min-h-8 px-2 py-1" onClick={() => setEditing(v)} aria-label={`Edit ${v.name}`}>

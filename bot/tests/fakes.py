@@ -181,12 +181,15 @@ class FakeBackend:
     down: bool = False
     # A tiny REST state for the agent's tools (`call`).
     products: dict[int, dict] = field(default_factory=dict)
-    cart: dict | None = None
-    lines: list[dict] = field(default_factory=list)
-    requests: list[dict] = field(default_factory=list)
+    carts: list[dict] = field(default_factory=list)  # open carts, with "owner": uid
+    lines: list[dict] = field(default_factory=list)  # with "cart_id" (default: first)
+    requests: list[dict] = field(default_factory=list)  # pending, in carts
+    triage: list[dict] = field(default_factory=list)
     rest: list[tuple[str, str, Any]] = field(default_factory=list)
     vendors: list[dict] = field(
-        default_factory=lambda: [{"id": 1, "name": "Costco", "is_active": True}]
+        default_factory=lambda: [
+            {"id": 1, "name": "Costco", "is_active": True, "owner_id": None}
+        ]
     )
     expired_tokens: set[str] = field(default_factory=set)
     fail: dict[str, ApiError] = field(default_factory=dict)  # "POST /path" -> error
@@ -315,27 +318,117 @@ class FakeBackend:
 
     # --- REST for the agent's tools ----------------------------------------------------
 
-    def product(self, name, price="3.49", vendor="Costco", active=True):
+    def product(self, name, price="3.49", vendor="Costco", active=True, vendor_id=1):
         pid = len(self.products) + 1
         self.products[pid] = {
             "id": pid,
             "name": name,
             "price": price,
             "is_active": active,
-            "vendor": {"id": 1, "name": vendor},
+            "vendor": {"id": vendor_id, "name": vendor},
         }
         return pid
 
-    def open_cart(self, title="Weekly groceries"):
-        self.cart = {"id": 7, "title": title, "target_date": None, "status": "open"}
+    def vendor(self, name, owner=None):
+        vid = len(self.vendors) + 1
+        self.vendors.append(
+            {"id": vid, "name": name, "is_active": True, "owner_id": owner}
+        )
+        return vid
+
+    def open_cart(self, title="Weekly groceries", owner=None, target_date=None):
+        """An open cart. Without an owner, an Admin "Pooja" owns it and every
+        vendor nobody owns yet."""
+        if owner is None:
+            owner = self.add("+15550009999", "Pooja", "Admin", perms=ADMIN_PERMS).id
+        for v in self.vendors:
+            if v["owner_id"] is None:
+                v["owner_id"] = owner
+        cid = 7 + len(self.carts)
+        self.carts.append(
+            {
+                "id": cid,
+                "title": title,
+                "target_date": target_date,
+                "status": "open",
+                "owner": owner,
+            }
+        )
+        return cid
 
     def _ref(self, uid):
         u = self.users[uid]
         return {"id": u.id, "name": f"{u.fname} {u.lname}"}
 
-    def _view(self, me):
+    def _cart_of(self, uid):
+        return next((c for c in self.carts if c["owner"] == uid), None)
+
+    def _vendor_out(self, v):
+        return {
+            **{k: x for k, x in v.items() if k != "owner_id"},
+            "owner": self._ref(v["owner_id"]) if v["owner_id"] else None,
+        }
+
+    def _product_out(self, p):
+        v = next(x for x in self.vendors if x["id"] == p["vendor"]["id"])
+        cart = None
+        if v["owner_id"]:
+            c = self._cart_of(v["owner_id"])
+            cart = {
+                "owner": self._ref(v["owner_id"]),
+                "title": c["title"]
+                if c
+                else f"{self.users[v['owner_id']].fname}'s cart",
+                "open_cart_id": c["id"] if c else None,
+            }
+        return {**p, "cart": cart}
+
+    def _route(self, vendor_id):
+        """The open cart for a vendor, or the backend's errors."""
+        v = next(x for x in self.vendors if x["id"] == vendor_id)
+        if v["owner_id"] is None:
+            raise ApiError(422, {"code": "vendor_unowned", "message": "unowned"})
+        c = self._cart_of(v["owner_id"])
+        if c is None:
+            raise ApiError(
+                409,
+                {
+                    "code": "cart_not_open",
+                    "message": "not open",
+                    "owner": self._ref(v["owner_id"]),
+                    "title": "x",
+                },
+            )
+        return c
+
+    def _expect(self, cart, body):
+        if body.get("expect_cart_id") not in (None, cart["id"]):
+            raise ApiError(
+                409,
+                {
+                    "code": "cart_changed",
+                    "message": "changed",
+                    "cart_id": cart["id"],
+                    "title": cart["title"],
+                },
+            )
+
+    def _req_out(self, r, me):
+        return {
+            **r,
+            "owner": self._ref(r["owner"]),
+            "can_edit": r["owner"] == me.id,
+            "added_at": "2026-12-10T10:00:00Z",
+            "detail_score": 1,
+        }
+
+    def _view(self, me, cart):
+        cid = cart["id"]
+        mine = [
+            ln for ln in self.lines if ln.get("cart_id", self.carts[0]["id"]) == cid
+        ]
         groups: dict[str, list] = {}
-        for ln in self.lines:
+        for ln in mine:
             p = self.products[ln["product_id"]]
             groups.setdefault(p["vendor"]["name"], []).append(
                 {
@@ -352,11 +445,12 @@ class FakeBackend:
             )
         total = sum(
             float(self.products[ln["product_id"]]["price"]) * ln["quantity"]
-            for ln in self.lines
+            for ln in mine
         )
         return {
-            **self.cart,
-            "created_by": self._ref(1),
+            **cart,
+            "owner": self._ref(cart["owner"]),
+            "created_by": self._ref(cart["owner"]),
             "created_at": "2026-12-10T09:00:00Z",
             "ordered_by": None,
             "ordered_at": None,
@@ -365,17 +459,28 @@ class FakeBackend:
                 for v, items in groups.items()
             ],
             "pending_requests": [
-                {
-                    **r,
-                    "owner": self._ref(r["owner"]),
-                    "can_edit": r["owner"] == me.id,
-                    "added_at": "2026-12-10T10:00:00Z",
-                    "detail_score": 1,
-                }
+                self._req_out(r, me)
                 for r in self.requests
+                if r.get("cart_id", self.carts[0]["id"]) == cid
             ],
-            "totals": {"items": len(self.lines), "estimated_cost": f"{total:.2f}"},
+            "totals": {"items": len(mine), "estimated_cost": f"{total:.2f}"},
         }
+
+    def _new_request(self, body, me):
+        r = {
+            "id": 500 + len(self.requests) + len(self.triage),
+            "owner": me.id,
+            **{
+                k: v
+                for k, v in body.items()
+                if k not in ("vendor_id", "expect_cart_id")
+            },
+            "req_vendor_id": body.get("vendor_id"),
+        }
+        for k in ("req_description", "req_brand", "req_url", "req_notes"):
+            r.setdefault(k, None)
+        r.setdefault("req_estimated_price", None)
+        return r
 
     async def call(self, method, path, *, token=None, **kw):
         self._check(f"{method} {path}")
@@ -387,13 +492,12 @@ class FakeBackend:
         me = self._by_token(token)
         body = kw.get("json")
         self.rest.append((method, path, body))
-        no_cart = ApiError(404, {"code": "no_open_cart", "message": "No open cart."})
-        if method == "GET" and path == "/carts/current":
-            if self.cart is None:
-                raise no_cart
-            return self._view(me)
+        if method == "GET" and path == "/carts/open":
+            own = sorted(self.carts, key=lambda c: c["owner"] != me.id)
+            return [self._view(me, c) for c in own]
         if method == "GET" and path == "/vendors":
-            return {"items": self.vendors, "total": len(self.vendors)}
+            items = [self._vendor_out(v) for v in self.vendors]
+            return {"items": items, "total": len(items)}
         if method == "POST" and path == "/products":
             if body["vendor_id"] not in [v["id"] for v in self.vendors]:
                 raise ApiError(404, {"code": None, "message": "Vendor not found."})
@@ -402,21 +506,38 @@ class FakeBackend:
             return self.products[pid]
         if method == "GET" and path == "/products":
             q = (kw.get("params") or {}).get("q", "").casefold()
-            items = [p for p in self.products.values() if q in p["name"].casefold()]
+            items = [
+                self._product_out(p)
+                for p in self.products.values()
+                if q in p["name"].casefold()
+            ]
             return {"items": items, "total": len(items)}
         if m := re.fullmatch(r"/products/(\d+)", path):
             p = self.products.get(int(m[1]))
             if p is None:
                 raise ApiError(404, {"code": None, "message": "Not found."})
-            return p
-        if method == "POST" and re.fullmatch(r"/carts/\d+/items", path):
+            return self._product_out(p)
+        if method == "POST" and path == "/items":
+            p = self.products[body["product_id"]]
+            cart = self._route(p["vendor"]["id"])
+            self._expect(cart, body)
             for ln in self.lines:
-                if ln["product_id"] == body["product_id"] and ln["owner"] == me.id:
+                if (
+                    ln["product_id"] == body["product_id"]
+                    and ln["owner"] == me.id
+                    and ln.get("cart_id", self.carts[0]["id"]) == cart["id"]
+                ):
                     ln["quantity"] += body["quantity"]
-                    return ln
-            ln = {"id": len(self.lines) + 100, "owner": me.id, **body}
+                    return {"cart": cart, "item": ln}
+            ln = {
+                "id": len(self.lines) + 100,
+                "owner": me.id,
+                "cart_id": cart["id"],
+                "product_id": body["product_id"],
+                "quantity": body["quantity"],
+            }
             self.lines.append(ln)
-            return ln
+            return {"cart": cart, "item": ln}
         if m := re.fullmatch(r"/carts/\d+/items/(\d+)", path):
             ln = next(x for x in self.lines if x["id"] == int(m[1]))
             if method == "DELETE":
@@ -424,16 +545,43 @@ class FakeBackend:
                 return None
             ln.update(body)
             return ln
-        if method == "POST" and re.fullmatch(r"/carts/\d+/requests", path):
-            r = {"id": len(self.requests) + 500, "owner": me.id, **body}
-            for k in ("req_description", "req_brand", "req_url", "req_notes"):
-                r.setdefault(k, None)
-            r.setdefault("req_preferred_vendor", None)
-            r.setdefault("req_estimated_price", None)
+        if method == "POST" and path == "/requests":
+            r = self._new_request(body, me)
+            if body["vendor_id"] is None:
+                self.triage.append(r)
+                return {"cart": None, "request": r}
+            cart = self._route(body["vendor_id"])
+            self._expect(cart, body)
+            r["cart_id"] = cart["id"]
             self.requests.append(r)
-            return r
-        if method == "GET" and re.fullmatch(r"/carts/\d+/summary", path):
-            view = self._view(me)
+            return {"cart": cart, "request": r}
+        if method == "GET" and path == "/requests/triage":
+            seen = self.triage
+            if "request:resolve" not in me.permissions:
+                seen = [r for r in seen if r["owner"] == me.id]
+            return [self._req_out(r, me) for r in seen]
+        if m := re.fullmatch(r"/requests/triage/(\d+)/route", path):
+            r = next(x for x in self.triage if x["id"] == int(m[1]))
+            cart = self._route(body["vendor_id"])
+            self.triage.remove(r)
+            self.requests.append(
+                {**r, "cart_id": cart["id"], "req_vendor_id": body["vendor_id"]}
+            )
+            return {"cart": cart, "request": r}
+        if m := re.fullmatch(r"/carts/\d+/requests/(\d+)/route", path):
+            r = next(x for x in self.requests if x["id"] == int(m[1]))
+            self.requests.remove(r)
+            if body["vendor_id"] is None:
+                self.triage.append({**r, "req_vendor_id": None})
+                return {"cart": None, "request": r}
+            cart = self._route(body["vendor_id"])
+            self.requests.append(
+                {**r, "cart_id": cart["id"], "req_vendor_id": body["vendor_id"]}
+            )
+            return {"cart": cart, "request": r}
+        if method == "GET" and (m := re.fullmatch(r"/carts/(\d+)/summary", path)):
+            cart = next(c for c in self.carts if c["id"] == int(m[1]))
+            view = self._view(me, cart)
             return {
                 "cart_id": view["id"],
                 "status": view["status"],

@@ -103,9 +103,10 @@ async def test_request_form_runs_without_confirm(deps, worker):
         brand="Dawn",
         url="",
         estimated_price="4.5",
+        preferred_vendor="COSTCO",
     )
     assert done.body.startswith("Done. Asked for 2 x “Dish soap”")
-    [r] = deps.backend.requests
+    [r] = deps.backend.requests  # the shop's name matched: into its owner's cart
     assert (r["req_name"], r["quantity"], r["req_brand"]) == ("Dish soap", 2, "Dawn")
     assert r["req_url"] is None and r["req_estimated_price"] == "4.5"
 

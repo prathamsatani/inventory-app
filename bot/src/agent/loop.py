@@ -107,12 +107,20 @@ class Run:
         today = datetime.now(tz).strftime("%A %Y-%m-%d")
         me = names.remember(self.who.user_id or 0, self.who.fname or "")
         try:
-            cart = await self.ctx().cart()
+            carts = await self.ctx().carts()
         except (ApiError, BackendUnavailable):
-            cart = None
+            carts = []
         open_cart = (
-            f"Open cart: {cart.get('title') or 'untitled'} (cart_id {cart['id']})."
-            if cart
+            "Open carts: "
+            + "; ".join(
+                f"{c.get('title') or 'untitled'} of "
+                f"{names.remember(c['owner']['id'], c['owner']['name'])}"
+                f"{' (yours)' if c['owner']['id'] == self.who.user_id else ''}"
+                f" (cart_id {c['id']})"
+                for c in carts
+            )
+            + "."
+            if carts
             else "No cart is open."
         )
         return (
@@ -205,6 +213,7 @@ class Run:
             if t.name != "open_form" or s.wa_forms
         ]
         ctx = self.ctx()
+        ctx.names = names
         for _ in range(s.llm_max_calls):
             try:
                 reply: Reply = await llm.generate(
@@ -241,10 +250,12 @@ class Run:
                 await wa.send_text(self.phone, text or texts.STUCK)
                 return
 
-            responses, planned, choose = await self.run_calls(ctx, names, reply)
+            responses, planned, skipped, choose = await self.run_calls(
+                ctx, names, reply
+            )
             doc["contents"].append({"role": "user", "parts": responses})
             if planned:
-                await self.hold(planned)
+                await self.hold(planned, [names.restore(x) for x in skipped])
                 return
             if choose:
                 await self.choose(doc, names, choose)
@@ -253,8 +264,9 @@ class Run:
 
     async def run_calls(
         self, ctx: T.Ctx, names: Names, reply: Reply
-    ) -> tuple[list[dict], list[T.Planned], dict | None]:
+    ) -> tuple[list[dict], list[T.Planned], list[str], dict | None]:
         planned: list[T.Planned] = []
+        skipped: list[str] = []  # writes that failed their checks (FR-BOT-18)
         choose: dict | None = None
 
         async def one(call) -> dict:
@@ -272,9 +284,11 @@ class Run:
                     return {"status": "awaiting_confirmation"}
                 return names.scrub(result)
             except T.ToolError as e:
+                if tool.kind == "write":
+                    skipped.append(str(e))
                 return {"error": str(e)}
             except ApiError as e:
-                return {"error": T.explain(e)}
+                return {"error": T.explain(e, ctx.person)}
             except (TypeError, ValueError, KeyError):
                 log.exception("tool %s failed on its arguments", call.name)
                 return {"error": "Those details didn't work. Please check them."}
@@ -291,23 +305,25 @@ class Run:
             }
             for c, r in zip(reply.calls, results, strict=True)
         ]
-        return responses, planned, choose
+        return responses, planned, skipped, choose
 
     # --- the gate -----------------------------------------------------------------------
 
-    async def hold(self, planned: list[T.Planned]) -> None:
+    async def hold(self, planned: list[T.Planned], skipped: list[str] = ()) -> None:
         action = {
             "id": uuid.uuid4().hex[:12],
             "calls": [asdict(p) for p in planned],
             "expires_at": int(time.time()) + ACTION_TTL,
         }
         self.deps.store.save_action(self.phone, action)
-        if len(planned) == 1:
+        if len(planned) == 1 and not skipped:
             body = texts.CONFIRM_ASK.format(summary=planned[0].summary + ".")
         else:
-            body = texts.CONFIRM_MANY.format(
-                lines="\n".join(f"- {p.summary}" for p in planned)
-            )
+            lines = _grouped(planned)
+            if skipped:
+                not_added = "\n".join(f"- {x}" for x in skipped)
+                lines += "\n\n" + texts.NOT_ADDED.format(lines=not_added)
+            body = texts.CONFIRM_MANY.format(lines=lines)
         await self.deps.wa.send_buttons(
             self.phone,
             body,
@@ -425,3 +441,20 @@ def whatsapp_format(text: str) -> str:
     """Markdown bold to WhatsApp bold; headings to plain lines."""
     text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
     return re.sub(r"(?m)^#{1,6}\s*", "", text).strip()
+
+
+def _grouped(planned: list[T.Planned]) -> str:
+    """One line per change; changes to a cart under its name (design 6.2)."""
+    out: list[str] = []
+    groups: dict[str | None, list[T.Planned]] = {}
+    for p in planned:
+        groups.setdefault(p.group, []).append(p)
+    if len(groups) == 1 and None in groups:
+        return "\n".join(f"- {p.summary}" for p in planned)
+    for group, items in groups.items():
+        if group is None:
+            out += [f"- {p.summary}" for p in items]
+        else:
+            out.append(group)
+            out += [f"  - {p.line or p.summary}" for p in items]
+    return "\n".join(out)

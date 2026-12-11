@@ -617,6 +617,8 @@ def update_role(
     before = _role_snapshot(role)
     _apply_role(db, role, body.model_dump(exclude_unset=True))
     _keep_a_superadmin(active)
+    for u in active:  # FR-ADM-11: a role that lost cart:create releases its vendors
+        release_if_not_owner(db, u, actor, request)
     after = _role_snapshot(role)
     if after != before:
         audit.log(db, actor.id, "role.updated", "role", role.id, before, after, request)

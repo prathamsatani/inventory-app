@@ -18,8 +18,11 @@ Env: `API_ORIGIN` (default `http://localhost:8000`) - the backend; `/api/*` is r
 src/proxy.ts              optimistic redirect to /login?next= when no session cookie
 src/app/(auth)/           login, register, forgot-password, reset-password (centred card)
 src/app/(app)/            authenticated shell: layout fetches /users/me (real auth check), header, error/loading
-  page.tsx                open cart       history/ ...        notifications/   profile/
-  admin/, superadmin/     (admin pages: built on this foundation)
+  page.tsx                open carts (one section each; adds are routed by the server)
+  history/ ...  notifications/  profile/ (cart label)
+  admin/cart              my cart | triage tabs, other open carts (read-only unless cart:manage_all)
+  admin/vendors           my vendors: claim/release, cart label
+  admin/, superadmin/     catalog (vendor owners), members, analytics (owner filter), users, roles, audit
 src/lib/api/types.ts      hand-written from backend/API.md
 src/lib/api/client.ts     browser client (see below)
 src/lib/api/server.ts     server-only: serverGet(path), getMe() (cached per request)

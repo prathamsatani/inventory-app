@@ -2,7 +2,8 @@
 import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { qs, useApi } from "@/lib/api/client";
-import type { BasketRow, ParticipationRow, SuggestionRow, TopProductRow, TrendRow, VendorSpendRow } from "@/lib/api/types";
+import type { BasketRow, OwnerSpendRow, Page, ParticipationRow, SuggestionRow, TopProductRow, TrendRow, Vendor, VendorSpendRow } from "@/lib/api/types";
+import { vendorOwners } from "@/components/history/HistoryList";
 import { formatMoney } from "@/lib/format";
 import { Button, EmptyState, ErrorState, Input, Select, Table, Td, Th } from "@/components/ui";
 import { Loading } from "./Pager";
@@ -299,6 +300,48 @@ function Basket({ range }: { range: Params }) {
   );
 }
 
+function Owners({ range }: { range: Params }) {
+  return (
+    <Panel<{ items: OwnerSpendRow[] }> id="owners" title="Spend by cart owner" path="owners" params={range}>
+      {(d) => (
+        <Figure
+          label="Bar chart of spend by cart owner"
+          table={
+            <Table caption="Spend by cart owner">
+              <thead>
+                <tr>
+                  <Th>Owner</Th>
+                  <Th className="text-right">Carts</Th>
+                  <Th className="text-right">Spend</Th>
+                  <Th className="text-right">Quantity</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {d.items.map((r) => (
+                  <tr key={r.owner.id}>
+                    <Td>{r.owner.name}</Td>
+                    <Td className="text-right">{r.carts}</Td>
+                    <Td className="text-right">{formatMoney(r.spend)}</Td>
+                    <Td className="text-right">{r.quantity}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          }
+        >
+          <BarChart data={d.items.map((r) => ({ name: r.owner.name, spend: num(r.spend) }))}>
+            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
+            <XAxis dataKey="name" {...axis} />
+            <YAxis {...axis} />
+            <Tooltip {...tip} cursor={{ fill: "var(--border)", opacity: 0.4 }} formatter={(v) => formatMoney(String(v))} />
+            <Bar dataKey="spend" name="Spend" fill="var(--primary)" />
+          </BarChart>
+        </Figure>
+      )}
+    </Panel>
+  );
+}
+
 function Participation({ range }: { range: Params }) {
   return (
     <Panel<{ items: ParticipationRow[] }> id="part" title="Participation" path="participation" params={range}>
@@ -346,26 +389,36 @@ function Suggestions({ range }: { range: Params }) {
 }
 
 export function Analytics() {
-  const [draft, setDraft] = useState({ from: "", to: "" });
+  const [draft, setDraft] = useState({ from: "", to: "", owner_id: "" });
   const [range, setRange] = useState<Params>({});
+  const vendors = useApi<Page<Vendor>>("/vendors?limit=200");
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-bold">Analytics</h1>
       <p className="text-sm text-muted">Based on ordered carts only.</p>
       <form
-        className="grid gap-3 sm:grid-cols-3 sm:items-end"
+        className="grid gap-3 sm:grid-cols-4 sm:items-end"
         onSubmit={(e) => {
           e.preventDefault();
-          setRange({ from: draft.from || undefined, to: draft.to || undefined });
+          setRange({ from: draft.from || undefined, to: draft.to || undefined, owner_id: draft.owner_id || undefined });
         }}
       >
         <Input label="From" type="date" value={draft.from} onChange={(e) => setDraft({ ...draft, from: e.target.value })} />
         <Input label="To" type="date" value={draft.to} onChange={(e) => setDraft({ ...draft, to: e.target.value })} />
-        <Button type="submit">Apply range</Button>
+        <Select label="Cart owner" value={draft.owner_id} onChange={(e) => setDraft({ ...draft, owner_id: e.target.value })}>
+          <option value="">All owners</option>
+          {vendorOwners(vendors.data?.items).map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.name}
+            </option>
+          ))}
+        </Select>
+        <Button type="submit">Apply filters</Button>
       </form>
       <Trends range={range} />
       <TopProducts range={range} />
       <Vendors range={range} />
+      <Owners range={range} />
       <Basket range={range} />
       <Participation range={range} />
       <Suggestions range={range} />

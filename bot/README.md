@@ -13,6 +13,16 @@ before the model sees them, quota paced through counters in the table, conversat
 kept 30 days. The dispatcher sends the utility templates in `src/whatsapp/templates.py`
 and falls back to free text inside the 24-hour window while one is not approved.
 
+Several carts (SD v0.3 section 6): each Admin runs at most one cart for the shops they
+own, and the backend routes every add or request to the cart of the shop's owner. The
+tools read `GET /carts/open` once per message; `add_item` and `request_item` post
+to `/items` and `/requests` with `expect_cart_id`, so a confirmation that went stale
+fails with `cart_changed`. Several changes in one message are confirmed together,
+grouped by cart, with a "Not added" list for anything refused. Admin actions default
+to the Admin's own cart (cart_id for Superadmins); `list_triage` and `route_request`
+place "not sure" requests. Household-notification muting is hidden while FR-NOT-1 is
+suspended.
+
 ```sh
 cp .env.example .env        # fill in; never commit
 uv sync

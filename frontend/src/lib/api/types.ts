@@ -17,6 +17,7 @@ export type Me = {
   created_at: string;
   role: { id: number; name: string };
   permissions: string[];
+  cart_label: string | null;
 };
 
 export type Vendor = {
@@ -27,7 +28,10 @@ export type Vendor = {
   website: string | null;
   notes: string | null;
   is_active: boolean;
+  owner: UserRef | null;
 };
+/** The cart a product goes to (FR-OWN-10); null when its vendor has no owner. */
+export type ProductCart = { owner: UserRef; title: string; open_cart_id: number | null };
 export type Product = {
   id: number;
   name: string;
@@ -37,6 +41,7 @@ export type Product = {
   sku: string | null;
   is_active: boolean;
   vendor: { id: number; name: string };
+  cart: ProductCart | null;
 };
 
 export type RequestFields = {
@@ -44,7 +49,7 @@ export type RequestFields = {
   req_description: string | null;
   req_brand: string | null;
   req_url: string | null;
-  req_preferred_vendor: string | null;
+  req_vendor_id: number | null;
   req_estimated_price: Money | null;
   req_notes: string | null;
 };
@@ -76,6 +81,7 @@ export type CartView = {
   title: string | null;
   target_date: string | null;
   status: "open" | "ordered" | "cancelled";
+  owner: UserRef;
   created_by: UserRef;
   created_at: string;
   ordered_by: UserRef | null;
@@ -84,9 +90,11 @@ export type CartView = {
   pending_requests: ItemRequest[];
   totals: { items: number; estimated_cost: Money };
 };
+export type CartRef = { id: number; title: string | null; owner: UserRef };
 export type CartListItem = {
   id: number;
   title: string | null;
+  owner: UserRef;
   status: string;
   created_at: string;
   ordered_at: string | null;
@@ -188,5 +196,6 @@ export type BasketRow = {
   confidence: number;
   lift: number;
 };
+export type OwnerSpendRow = { owner: UserRef; spend: Money; quantity: number; carts: number };
 export type ParticipationRow = { user: UserRef; carts: number; items: number };
 export type SuggestionRow = { product_id: number; product_name: string; vendor_name: string; carts_ordered_in: number };

@@ -200,6 +200,21 @@ def test_deactivation_and_denied_override_release_vendors(
     assert owner_of(vb.id) is None
 
 
+def test_role_losing_cart_create_releases_its_holders_vendors(
+    client, db, make_user, as_user
+):
+    boss = make_user("Superadmin")
+    admin = make_user("Admin")
+    v = vendor(db, owner_id=admin.id)
+    as_user(boss)
+    rid = role_id("Admin")
+    [role] = [r for r in client.get(f"{API}/roles").json() if r["id"] == rid]
+    perms = [p for p in role["permissions"] if p != "cart:create"]
+    r = client.patch(f"{API}/roles/{rid}", json={"name": "Admin", "permissions": perms})
+    assert r.status_code == 200, r.text
+    assert owner_of(v.id) is None
+
+
 # --- unowned vendors (FR-OWN-7, FR-OWN-8) --------------------------------------------
 
 
