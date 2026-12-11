@@ -126,7 +126,9 @@ before risky changes (also billed per GB while kept).
 - [ ] Google AI Studio: project with no billing account; Gemini key; free-tier limits
       copied into `LLM_*`.
 
-Until templates are approved (M11), the bot sends notifications only inside the
-recipient's 24-hour window; outside it the outbox row is marked failed
-(`outside_window_no_template`). An Admin who writes to the bot sees the waiting
+The bot sends the approved template first (it works with the window closed). If Meta
+refuses it, for example because it is still pending, the bot falls back to free text,
+which only works inside the recipient's 24-hour window; outside it the outbox row is
+marked failed (`outside_window_no_template`). Check approvals with
+`cd bot && uv run python -m src.whatsapp.templates status`. An Admin who writes to the bot sees the waiting
 join requests with Approve/Deny buttons.
