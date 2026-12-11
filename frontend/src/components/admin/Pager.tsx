@@ -21,8 +21,8 @@ export function Pager({ offset, total, onChange }: { offset: number; total: numb
 
 export const Loading = () => (
   <div className="space-y-2" role="status" aria-label="Loading">
-    <div aria-hidden className="h-10 animate-pulse rounded bg-border/60" />
-    <div aria-hidden className="h-10 animate-pulse rounded bg-border/60" />
-    <div aria-hidden className="h-10 animate-pulse rounded bg-border/60" />
+    <div aria-hidden className="h-10 animate-pulse rounded bg-surface-2" />
+    <div aria-hidden className="h-10 animate-pulse rounded bg-surface-2" />
+    <div aria-hidden className="h-10 animate-pulse rounded bg-surface-2" />
   </div>
 );

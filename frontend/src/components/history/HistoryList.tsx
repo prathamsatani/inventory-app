@@ -49,7 +49,7 @@ function Mine() {
   if (!data?.items.length) return <EmptyState title="You have no ordered items yet" />;
   return (
     <div className="space-y-3">
-      <Table caption="My ordered items">
+      <Table stack caption="My ordered items">
         <thead>
           <tr>
             <Th>Cart</Th>
@@ -140,7 +140,7 @@ function All() {
         <EmptyState title="No ordered carts match" />
       ) : (
         <>
-          <Table caption="Ordered carts">
+          <Table stack caption="Ordered carts">
             <thead>
               <tr>
                 <Th>Cart</Th>
@@ -179,7 +179,7 @@ export function HistoryList({ mine }: { mine: boolean }) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-2xl font-bold">{mine ? "My history" : "History"}</h1>
+        <h1 className="text-2xl md:text-3xl">{mine ? "My history" : "History"}</h1>
         <Link href={mine ? "/history" : "/history?mine=1"} className="text-sm underline">
           {mine ? "All ordered carts" : "My history"}
         </Link>

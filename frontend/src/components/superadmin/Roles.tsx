@@ -43,7 +43,7 @@ function RoleForm({ role, roles, permissions, onClose, onSaved }: { role: Role |
             </option>
           ))}
       </Select>
-      <fieldset className="rounded-lg border border-border p-3">
+      <fieldset className="rounded-xl border border-border bg-surface shadow-card p-3">
         <legend className="px-1 text-sm font-medium">Permissions</legend>
         <div className="grid gap-1 sm:grid-cols-2">
           {permissions.map((p) => (
@@ -84,7 +84,7 @@ export function Roles() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-2xl font-bold">Roles</h1>
+        <h1 className="text-2xl md:text-3xl">Roles</h1>
         <Button onClick={() => setEditing("new")}>New role</Button>
       </div>
       {list.length === 0 ? (
@@ -92,7 +92,7 @@ export function Roles() {
       ) : (
         <ul className="space-y-3">
           {list.map((r) => (
-            <li key={r.id} className="space-y-2 rounded-lg border border-border p-3">
+            <li key={r.id} className="space-y-2 rounded-xl border border-border bg-surface shadow-card p-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <h2 className="font-semibold">{r.name}</h2>

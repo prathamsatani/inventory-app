@@ -23,7 +23,7 @@ export function CartScreen({ initial }: { initial: CartView[] | null }) {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <h1 className="text-2xl font-bold">Open carts</h1>
+        <h1 className="text-2xl md:text-3xl">Open carts</h1>
         {can("cart:edit_own") && !!carts?.length && <Button onClick={() => setAdding(true)}>Add item</Button>}
       </div>
       {!carts?.length ? (
@@ -137,9 +137,9 @@ function CartSection({
     );
 
   return (
-    <section aria-labelledby={`cart-${cart.id}-h`} className="space-y-4 rounded-lg border border-border p-4">
+    <section aria-labelledby={`cart-${cart.id}-h`} className="space-y-4 rounded-xl border border-border bg-surface shadow-card p-4">
       <div>
-        <h2 id={`cart-${cart.id}-h`} className="text-xl font-bold">
+        <h2 id={`cart-${cart.id}-h`} className="font-serif text-xl font-medium">
           {cart.title ?? "Open cart"}
         </h2>
         <p className="text-sm text-muted">
@@ -148,7 +148,7 @@ function CartSection({
         </p>
       </div>
 
-      <div aria-live="polite" className="rounded-lg border border-border bg-surface p-3 text-sm">
+      <div aria-live="polite" className="rounded-xl bg-surface-2 p-3 text-sm">
         <p className="flex flex-wrap gap-x-6 gap-y-1">
           <span>
             <strong>{cart.totals.items}</strong> items
@@ -188,7 +188,7 @@ function CartSection({
         {pending.length === 0 ? (
           <p className="text-sm text-muted">No pending requests.</p>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border">
+          <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">
             {pending.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
                 <div>

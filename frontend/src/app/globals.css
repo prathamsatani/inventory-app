@@ -1,55 +1,63 @@
 @import "tailwindcss";
 
+/* Warm light theme (ivory + terracotta). Contrast checked: primary on white 5.0:1, muted on ivory 5.2:1. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-  --surface: #f6f7f9;
-  --border: #d4d7dd;
-  --muted: #5b6270;
-  --primary: #1d4ed8;
+  --background: #faf9f5;
+  --foreground: #1f1e1c;
+  --surface: #ffffff;
+  --surface-2: #f3f1ea;
+  --border: #e6e3d8;
+  --muted: #6b6960;
+  --primary: #ae5630;
+  --primary-hover: #974a29;
+  --primary-ink: #8f3f20;
+  --primary-soft: #f6e9e2;
   --primary-fg: #ffffff;
-  --danger: #b91c1c;
-  --success: #15803d;
-  --warning-bg: #fef3c7;
-  --warning-fg: #78350f;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0f1115;
-    --foreground: #ededed;
-    --surface: #1a1d24;
-    --border: #3a3f4a;
-    --muted: #a0a7b5;
-    --primary: #6d9bff;
-    --primary-fg: #0b1220;
-    --danger: #f87171;
-    --success: #4ade80;
-    --warning-bg: #422006;
-    --warning-fg: #fde68a;
-  }
+  --danger: #b42318;
+  --danger-soft: #fdecea;
+  --success: #2f7a4b;
+  --success-soft: #e6f2ea;
+  --warning-bg: #fbf0d9;
+  --warning-fg: #7a4b0f;
+  color-scheme: light;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
   --color-border: var(--border);
   --color-muted: var(--muted);
   --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-ink: var(--primary-ink);
+  --color-primary-soft: var(--primary-soft);
   --color-primary-fg: var(--primary-fg);
   --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
   --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
   --color-warning-bg: var(--warning-bg);
   --color-warning-fg: var(--warning-fg);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+  --font-serif: var(--font-source-serif), Georgia, serif;
+  --shadow-card: 0 1px 2px rgb(31 30 28 / 0.04), 0 1px 3px rgb(31 30 28 / 0.04);
+  --shadow-pop: 0 10px 30px -8px rgb(31 30 28 / 0.18), 0 2px 6px rgb(31 30 28 / 0.06);
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1 {
+  font-family: var(--font-serif);
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
 :focus-visible {
@@ -57,8 +65,42 @@ body {
   outline-offset: 2px;
 }
 
+::selection {
+  background: var(--primary-soft);
+}
+
 dialog::backdrop {
-  background: rgb(0 0 0 / 0.5);
+  background: rgb(31 30 28 / 0.35);
+  backdrop-filter: blur(2px);
+}
+
+/* Dialog: slides up as a bottom sheet on phones, fades in as a centred card from 640px. */
+dialog.sheet[open] {
+  animation: sheet-up 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes sheet-up {
+  from { transform: translateY(24px); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog.sheet[open] { animation: none; }
+}
+
+/* <Table stack>: rows become compact cards below 640px. First cell is the title; the rest wrap as a meta line. */
+@media (max-width: 639px) {
+  table.stack thead { display: none; }
+  table.stack, table.stack tbody { display: block; }
+  table.stack tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.75rem;
+    padding: 0.875rem 1rem;
+    border-bottom: 1px solid var(--border);
+  }
+  table.stack tr:last-child { border-bottom: 0; }
+  table.stack td { display: block; padding: 0; border: 0; text-align: left; color: var(--muted); font-size: 0.8125rem; }
+  table.stack td:first-child { width: 100%; color: var(--foreground); font-size: 0.9375rem; font-weight: 500; }
+  table.stack td:has(button) { width: 100%; padding-top: 0.25rem; }
 }
 
 @media print {

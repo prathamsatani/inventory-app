@@ -37,7 +37,7 @@ export function Audit() {
   const set = (k: keyof typeof draft) => (e: React.ChangeEvent<HTMLInputElement>) => setDraft({ ...draft, [k]: e.target.value });
   return (
     <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Audit log</h1>
+      <h1 className="text-2xl md:text-3xl">Audit log</h1>
       <form
         className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6 lg:items-end"
         role="search"

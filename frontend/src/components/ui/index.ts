@@ -6,3 +6,4 @@ export { EmptyState, ErrorState, Spinner, Skeleton } from "./States";
 export { Tabs } from "./Tabs";
 export { ToastProvider, useToast } from "./Toast";
 export { Table, Th, Td } from "./Table";
+export { Icon, type IconName } from "./Icon";

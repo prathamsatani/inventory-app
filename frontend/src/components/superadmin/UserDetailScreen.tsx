@@ -130,7 +130,7 @@ function Overrides({ user, permissions, disabled, onSaved }: { user: UserDetail;
   return (
     <div className="space-y-2">
       <FormError message={error} />
-      <ul className="divide-y divide-border rounded-lg border border-border">
+      <ul className="divide-y divide-border rounded-xl border border-border bg-surface shadow-card">
         {permissions.map((p) => (
           <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 p-2 text-sm">
             <span className="flex-1">
@@ -143,7 +143,7 @@ function Overrides({ user, permissions, disabled, onSaved }: { user: UserDetail;
                 value={state(p.name)}
                 disabled={disabled || busyPerm === p.name}
                 onChange={(e) => change(p.name, e.target.value)}
-                className="rounded-md border border-border bg-background px-2 py-1"
+                className="rounded-md border border-border bg-surface px-2 py-1"
               >
                 <option value="inherit">Inherit from role</option>
                 <option value="allow">Allow</option>
@@ -187,7 +187,7 @@ export function UserDetailScreen({ id }: { id: string }) {
         ← Users
       </Link>
       <div>
-        <h1 className="text-2xl font-bold">
+        <h1 className="text-2xl md:text-3xl">
           {u.fname} {u.lname}
         </h1>
         <p className="text-sm text-muted">

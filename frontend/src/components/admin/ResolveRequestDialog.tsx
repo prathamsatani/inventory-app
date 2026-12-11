@@ -52,7 +52,7 @@ function Existing({ cartId, ownerId, request, onClose, onDone }: Props & { reque
       ) : !items.length ? (
         <EmptyState title="No matching products in this cart’s shops">Try another search, create a new product, or move the request to another cart.</EmptyState>
       ) : (
-        <fieldset className="max-h-60 divide-y divide-border overflow-y-auto rounded-lg border border-border">
+        <fieldset className="max-h-60 divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface shadow-card">
           <legend className="sr-only">Matching products</legend>
           {items.map((p) => (
             <label key={p.id} className="flex cursor-pointer items-center gap-3 p-2 text-sm">
@@ -185,7 +185,7 @@ function NewProduct({ cartId, ownerId, request, onClose, onDone }: Props & { req
         <option value={NEW_VENDOR}>+ New vendor…</option>
       </Select>
       {isNew && (
-        <fieldset className="space-y-3 rounded-lg border border-border p-3">
+        <fieldset className="space-y-3 rounded-xl border border-border bg-surface shadow-card p-3">
           <legend className="px-1 text-sm font-medium">New vendor</legend>
           <Input label="Vendor name" required value={f.v_name} onChange={set("v_name")} error={fields["new_product.new_vendor.name"] ?? fields.name} />
           <Input label="Contact email (optional)" type="email" value={f.v_email} onChange={set("v_email")} />

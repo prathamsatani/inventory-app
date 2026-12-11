@@ -10,7 +10,7 @@ export function SummaryView({ summary }: { summary: Summary }) {
   return (
     <div className="space-y-3">
       {summary.vendors.map((v) => (
-        <section key={v.vendor.id} aria-label={v.vendor.name} className="rounded-lg border border-border">
+        <section key={v.vendor.id} aria-label={v.vendor.name} className="rounded-xl border border-border bg-surface shadow-card">
           <h3 className="flex justify-between gap-2 border-b border-border bg-surface px-3 py-2 text-sm font-semibold">
             <span>{v.vendor.name}</span>
             <span>{formatMoney(v.subtotal)}</span>

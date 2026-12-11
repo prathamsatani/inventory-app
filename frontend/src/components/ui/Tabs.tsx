@@ -13,7 +13,7 @@ export function Tabs<T extends string>({
   onChange: (v: T) => void;
 }) {
   return (
-    <div role="tablist" className="flex gap-1 overflow-x-auto border-b border-border">
+    <div role="tablist" className="flex w-full gap-1 overflow-x-auto rounded-xl bg-surface-2 p-1 sm:w-fit">
       {tabs.map((t) => (
         <button
           key={t.value}
@@ -33,8 +33,8 @@ export function Tabs<T extends string>({
               document.getElementById(`${id}-tab-${next.value}`)?.focus();
             }
           }}
-          className={`whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium ${
-            value === t.value ? "border-primary text-primary" : "border-transparent text-muted"
+          className={`min-h-9 flex-1 whitespace-nowrap rounded-lg px-4 py-1.5 text-sm font-medium transition-colors sm:flex-none ${
+            value === t.value ? "bg-surface text-foreground shadow-card" : "text-muted hover:text-foreground"
           }`}
         >
           {t.label}

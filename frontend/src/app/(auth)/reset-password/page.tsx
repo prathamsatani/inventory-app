@@ -25,7 +25,7 @@ function ResetForm() {
         if (await run(() => api.post("/auth/password-reset/confirm", { token, password }))) router.replace("/login");
       }}
     >
-      <h2 className="text-lg font-semibold">Choose a new password</h2>
+      <h2 className="font-serif text-xl">Choose a new password</h2>
       <FormError message={error} />
       <Input
         label="New password"

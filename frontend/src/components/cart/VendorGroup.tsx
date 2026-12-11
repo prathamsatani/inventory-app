@@ -17,13 +17,13 @@ export function VendorGroup({
 }) {
   const qty = (i: CartItem) => (renderQty ? renderQty(i) : i.quantity);
   return (
-    <section aria-label={group.vendor.name} className="rounded-lg border border-border">
-      <h3 className="flex justify-between gap-2 border-b border-border bg-surface px-3 py-2 font-semibold">
+    <section aria-label={group.vendor.name} className="rounded-xl border border-border bg-surface shadow-card">
+      <h3 className="flex justify-between gap-2 border-b border-border px-4 py-3 font-semibold">
         <span>{group.vendor.name}</span>
         <span>Subtotal {formatMoney(group.subtotal)}</span>
       </h3>
       <div className="hidden sm:block">
-        <Table caption={`${group.vendor.name} items`}>
+        <Table flat caption={`${group.vendor.name} items`}>
           <thead>
             <tr>
               <Th>Item</Th>

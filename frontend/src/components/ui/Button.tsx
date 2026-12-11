@@ -2,10 +2,10 @@ import type { ButtonHTMLAttributes } from "react";
 
 type Variant = "primary" | "secondary" | "danger" | "ghost";
 const styles: Record<Variant, string> = {
-  primary: "bg-primary text-primary-fg hover:opacity-90",
-  secondary: "border border-border bg-surface hover:bg-border/40",
-  danger: "bg-danger text-white hover:opacity-90",
-  ghost: "hover:bg-border/40",
+  primary: "bg-primary text-primary-fg shadow-card hover:bg-primary-hover",
+  secondary: "border border-border bg-surface shadow-card hover:bg-surface-2",
+  danger: "bg-danger text-primary-fg shadow-card hover:bg-danger/90",
+  ghost: "text-foreground hover:bg-surface-2",
 };
 
 export function Button({
@@ -17,7 +17,7 @@ export function Button({
   return (
     <button
       type={type}
-      className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-md px-4 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${styles[variant]} ${className}`}
+      className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] px-4 py-2 text-sm font-medium transition-colors active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10 ${styles[variant]} ${className}`}
       {...props}
     />
   );

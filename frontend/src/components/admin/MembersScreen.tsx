@@ -32,7 +32,7 @@ function RequestTable({ status }: { status: "pending" | "denied" }) {
     return <EmptyState title={status === "pending" ? "Nobody is waiting" : "No denied numbers"} />;
   return (
     <>
-      <Table caption={status === "pending" ? "Waiting for approval" : "Denied"}>
+      <Table stack caption={status === "pending" ? "Waiting for approval" : "Denied"}>
         <thead>
           <tr>
             <Th>Name</Th>
@@ -81,7 +81,7 @@ function RequestTable({ status }: { status: "pending" | "denied" }) {
 export function MembersScreen() {
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold">Members</h1>
+      <h1 className="text-2xl md:text-3xl">Members</h1>
       <p className="text-sm text-muted">
         People join by messaging the household WhatsApp number. Approving lets them use the shared cart; clearing a denial lets
         that number ask again.
