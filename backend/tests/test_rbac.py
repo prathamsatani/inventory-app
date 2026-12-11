@@ -148,7 +148,7 @@ def test_list_roles_shows_inherited_permissions(api, make_user, as_user):
 def test_list_permissions(api, make_user, as_user):
     as_user(make_user("Superadmin"))
     names = [p["name"] for p in api.get("/api/v1/permissions").json()]
-    assert "rbac:manage" in names and len(names) == 18
+    assert "rbac:manage" in names and len(names) == 20
 
 
 def test_create_and_edit_role(api, db, make_user, as_user):

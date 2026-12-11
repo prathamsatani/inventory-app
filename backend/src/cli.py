@@ -184,10 +184,20 @@ def seed_demo() -> None:
                 )
             )
     db.commit()
+    by_email = {u.email: u for u in db.all(User) if u.email}
+    admin, superadmin = (
+        by_email["admin@example.org"],
+        by_email["superadmin@example.org"],
+    )
     vendors = {v.name: v for v in db.all(Vendor)}
     products = {(p.vendor_id, p.name) for p in db.all(Product)}
     for vendor_name, items in DEMO_CATALOG.items():
-        vendor = vendors.get(vendor_name) or db.add(Vendor(name=vendor_name))
+        # Two cart owners (v0.3): office supplies for the Admin, the rest for the
+        # Superadmin, so local testing shows two carts.
+        owner = admin if vendor_name in ("Staples", "Uline") else superadmin
+        vendor = vendors.get(vendor_name) or db.add(
+            Vendor(name=vendor_name, owner_id=owner.id)
+        )
         for name, price, weight, sku in items:
             if (vendor.id, name) not in products:
                 db.add(

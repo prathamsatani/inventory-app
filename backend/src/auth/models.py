@@ -64,6 +64,8 @@ class User(Model):
     decided_by: int | None = None
     decided_at: datetime | None = None
     mute_broadcasts: bool = False
+    # Shown to members as the name of this owner's carts, e.g. "Groceries" (FR-OWN-4).
+    cart_label: str | None = None
     # Bumped on logout / password change / deactivation to revoke every session.
     token_version: int = 0
     # Fine-grained overrides on top of the role chain: permission name -> allow.

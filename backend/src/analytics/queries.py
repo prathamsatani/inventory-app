@@ -32,7 +32,9 @@ class Line:
     title: str | None
 
 
-def _lines(db: Session, d_from: date | None, d_to: date | None) -> list[Line]:
+def _lines(
+    db: Session, d_from: date | None, d_to: date | None, owner_id: int | None = None
+) -> list[Line]:
     lo = datetime.combine(d_from, time.min, UTC) if d_from else None
     hi = datetime.combine(d_to + timedelta(days=1), time.min, UTC) if d_to else None
     out = []
@@ -40,6 +42,8 @@ def _lines(db: Session, d_from: date | None, d_to: date | None) -> list[Line]:
         if c.status != CartStatus.ordered:
             continue
         if (lo and c.ordered_at < lo) or (hi and c.ordered_at >= hi):
+            continue
+        if owner_id is not None and c.owner_id != owner_id:
             continue
         for i in db.all(CartItem, c.id):
             if i.status == ItemStatus.active:
@@ -68,10 +72,10 @@ def _latest(lines: list[Line], key: str, attr: str) -> dict:
     return out
 
 
-def trends(db, d_from, d_to, bucket: str):
+def trends(db, d_from, d_to, bucket: str, *, owner_id=None):
     groups: dict[str, list[Line]] = defaultdict(list)
     labels = {}
-    for line in sorted(_lines(db, d_from, d_to), key=lambda x: x.ordered_at):
+    for line in sorted(_lines(db, d_from, d_to, owner_id), key=lambda x: x.ordered_at):
         if bucket == "month":
             key = line.ordered_at.strftime("%Y-%m")
             label = line.ordered_at.strftime("%b %Y")
@@ -102,8 +106,8 @@ def _totals(lines: list[Line], key: str) -> tuple[Counter, dict]:
     return qty, spend
 
 
-def top_products(db, d_from, d_to, by: str, limit: int):
-    lines = _lines(db, d_from, d_to)
+def top_products(db, d_from, d_to, by: str, limit: int, *, owner_id=None):
+    lines = _lines(db, d_from, d_to, owner_id)
     qty, spend = _totals(lines, "product_id")
     names = _latest(lines, "product_id", "product_name")
     rows = [
@@ -122,8 +126,8 @@ def top_products(db, d_from, d_to, by: str, limit: int):
     return rows[:limit]
 
 
-def vendors(db, d_from, d_to):
-    lines = _lines(db, d_from, d_to)
+def vendors(db, d_from, d_to, *, owner_id=None):
+    lines = _lines(db, d_from, d_to, owner_id)
     qty, spend = _totals(lines, "vendor_id")
     names = _latest(lines, "vendor_id", "vendor_name")
     rows = [
@@ -133,9 +137,18 @@ def vendors(db, d_from, d_to):
     return sorted(rows, key=lambda r: (-r["spend"], r["vendor_id"]))
 
 
-def basket(db, d_from, d_to, unit: str, min_support: float, min_confidence: float):
+def basket(
+    db,
+    d_from,
+    d_to,
+    unit: str,
+    min_support: float,
+    min_confidence: float,
+    *,
+    owner_id=None,
+):
     """Returns (number of baskets, directional rules A -> B). Design Appendix B.2."""
-    lines = _lines(db, d_from, d_to)
+    lines = _lines(db, d_from, d_to, owner_id)
     baskets: dict[str, set[int]] = defaultdict(set)
     for line in lines:
         b = str(line.cart_id) if unit == "cart" else f"{line.cart_id}:{line.user_id}"
@@ -165,8 +178,8 @@ def basket(db, d_from, d_to, unit: str, min_support: float, min_confidence: floa
     return total, rules[:50]
 
 
-def participation(db, d_from, d_to):
-    lines = _lines(db, d_from, d_to)
+def participation(db, d_from, d_to, *, owner_id=None):
+    lines = _lines(db, d_from, d_to, owner_id)
     users = {u.id: u for u in db.all(User)}
     carts, items = defaultdict(set), Counter()
     for line in lines:
@@ -185,9 +198,9 @@ def participation(db, d_from, d_to):
     return sorted(rows, key=lambda r: (-r["carts"], -r["items"], r["user_id"]))
 
 
-def suggestions(db, d_from, d_to):
+def suggestions(db, d_from, d_to, *, owner_id=None):
     """Products in at least half of the last 6 ordered carts (FR-ANL-7)."""
-    lines = _lines(db, d_from, d_to)
+    lines = _lines(db, d_from, d_to, owner_id)
     last = {}
     for line in lines:
         last[line.cart_id] = max(
@@ -211,3 +224,28 @@ def suggestions(db, d_from, d_to):
         if len(c) * 2 >= len(recent)
     ]
     return sorted(rows, key=lambda r: (-r["carts_ordered_in"], r["product_name"]))
+
+
+def owners(db, d_from, d_to, *, owner_id=None):
+    """Spend per cart owner (FR-ANL-3)."""
+    lines = _lines(db, d_from, d_to, owner_id)
+    owner_of = {c.id: c.owner_id for c in db.all(Cart)}
+    users = {u.id: u for u in db.all(User)}
+    spend, qty, carts = Counter(), Counter(), defaultdict(set)
+    for line in lines:
+        o = owner_of[line.cart_id]
+        spend[o] += line.spend
+        qty[o] += line.quantity
+        carts[o].add(line.cart_id)
+    rows = [
+        {
+            "owner_id": o,
+            "owner_name": f"{users[o].fname} {users[o].lname}",
+            "spend": spend[o],
+            "quantity": qty[o],
+            "carts": len(carts[o]),
+        }
+        for o in spend
+        if o in users
+    ]
+    return sorted(rows, key=lambda r: (-r["spend"], r["owner_id"]))

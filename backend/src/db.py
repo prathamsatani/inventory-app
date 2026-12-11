@@ -245,6 +245,7 @@ class Session:
         self._new: list[Model] = []
         self._deleted: list[Model] = []
         self._locks: list[Model] = []
+        self._checks: list[Model] = []
         self._bumped: list = []
 
     def rollback(self) -> None:
@@ -368,6 +369,12 @@ class Session:
         """Make the commit fail if `obj` changed since we read it, and change it, so
         any other transaction that locked it fails instead (no write skew)."""
         self._locks.append(obj)
+
+    def check(self, obj: Model) -> None:
+        """Make the commit fail (Conflict) if `obj` changed since we read it, without
+        changing it: transactions that only check the same item do not conflict with
+        each other, only with one that writes or locks it."""
+        self._checks.append(obj)
 
     def is_new(self, obj: Model) -> bool:
         return obj in self._new
@@ -569,6 +576,30 @@ class Session:
                 }
             )
             why.append(("version",))
+        locked = {id(o) for o in self._locks}
+        bumped = {
+            (pcls.table, pcls.partition(), pcls.sort_key(pid)) for pcls, pid in bumps
+        }
+        for obj in self._checks:
+            if (
+                id(obj) in touched
+                or id(obj) in locked
+                or obj in self._new
+                or (obj.table, *obj.key().values()) in bumped
+            ):
+                continue  # already conditioned on its _v (or new) in this transaction
+            ops.append(
+                {
+                    "ConditionCheck": {
+                        "TableName": _TABLES[obj.table],
+                        "Key": _attrs(obj.key()),
+                        "ConditionExpression": "#v = :v",
+                        "ExpressionAttributeNames": {"#v": "_v"},
+                        "ExpressionAttributeValues": _attrs({":v": obj._v}),
+                    }
+                }
+            )
+            why.append(("version",))
         self._bumped = [k for k in bumps] + [
             obj for obj in self._locks if id(obj) not in touched
         ]
@@ -595,6 +626,7 @@ class Session:
                 if p is not None:
                     p._v += 1
         self._new, self._deleted, self._locks, self._bumped = [], [], [], []
+        self._checks = []
         self._fresh = set()  # expire on commit, as SQLAlchemy does
 
 

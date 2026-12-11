@@ -12,7 +12,9 @@ def _named(name):
 
 
 def test_general_user_reads_but_cannot_manage(client, db, make_user, as_user):
-    p = product(db, name="Readable widget")
+    p = product(
+        db, name="Readable widget", v=vendor(db, owner_id=make_user("Admin").id)
+    )
     as_user(make_user())
     r = client.get(f"{API}/products", params={"q": "readable widget"})
     assert r.status_code == 200
@@ -34,6 +36,7 @@ def test_admin_creates_vendor_and_product(client, db, make_user, as_user):
     assert r.status_code == 201
     v = r.json()
     assert v["is_active"] is True and v["contact_email"] is None
+    assert v["owner"]["id"] == admin.id  # FR-OWN-5: an Admin owns what they create
     r = client.post(
         f"{API}/products",
         json={
@@ -53,6 +56,11 @@ def test_admin_creates_vendor_and_product(client, db, make_user, as_user):
         "sku": None,
         "is_active": True,
         "vendor": {"id": v["id"], "name": "Globex Cat"},
+        "cart": {
+            "owner": {"id": admin.id, "name": f"{admin.fname} {admin.lname}"},
+            "title": f"{admin.fname}'s cart",
+            "open_cart_id": None,
+        },
     }
     (row,) = audits(db, "catalog.product_created", r.json()["id"])
     assert row.actor_id == admin.id and row.after["price"] == "12.50"
@@ -75,10 +83,11 @@ def test_names_are_unique_case_insensitively(client, db, make_user, as_user):
 
 
 def test_filters_and_inactive_hidden_by_default(client, db, make_user, as_user):
-    v = vendor(db)
+    admin = make_user("Admin")
+    v = vendor(db, owner_id=admin.id)
     live = product(db, name="Filter live", v=v)
     dead = product(db, name="Filter dead", v=v, is_active=False)
-    product(db, name="Filter elsewhere")
+    product(db, name="Filter elsewhere", v=vendor(db, owner_id=admin.id))
     as_user(make_user())
     r = client.get(f"{API}/products", params={"vendor_id": v.id})
     assert [i["id"] for i in r.json()["items"]] == [live.id]
@@ -223,7 +232,7 @@ def test_csv_import_reports_inactive_vendor_and_bad_url(client, db, make_user, a
 
 
 def test_get_one_product_includes_inactive(client, db, make_user, as_user):
-    p = product(db, name="Single widget")
+    p = product(db, name="Single widget", v=vendor(db, owner_id=make_user("Admin").id))
     as_user(make_user())
     r = client.get(f"{API}/products/{p.id}")
     assert r.status_code == 200

@@ -11,6 +11,8 @@ from pydantic import (
     model_validator,
 )
 
+from src.schemas import UserRef
+
 
 def text_field(n: int):
     return Annotated[
@@ -66,6 +68,8 @@ class VendorIn(BaseModel):
     phone: Annotated[str, StringConstraints(max_length=20)] | None = None
     website: Url | None = None
     notes: Notes | None = None
+    # Superadmins (vendor:assign) may name the owner; others own what they create.
+    owner_id: int | None = None
 
 
 class VendorPatch(PatchModel):
@@ -76,6 +80,7 @@ class VendorPatch(PatchModel):
     website: Url | None = None
     notes: Notes | None = None
     is_active: bool | None = None
+    owner_id: int | None = None  # vendor:assign only; null = unowned
 
 
 class VendorOut(BaseModel):
@@ -87,6 +92,7 @@ class VendorOut(BaseModel):
     website: str | None
     notes: str | None
     is_active: bool
+    owner: UserRef | None = None
 
 
 class VendorRef(BaseModel):
@@ -117,6 +123,14 @@ class ProductPatch(PatchModel):
     is_active: bool | None = None
 
 
+class ProductCart(BaseModel):
+    """The cart a product is routed to (FR-CAT-1): owner, title, open cart if any."""
+
+    owner: UserRef
+    title: str
+    open_cart_id: int | None
+
+
 class ProductOut(BaseModel):
     id: int
     name: str
@@ -126,6 +140,7 @@ class ProductOut(BaseModel):
     sku: str | None
     is_active: bool
     vendor: VendorRef
+    cart: ProductCart | None = None  # where it goes when added; None = unowned
 
 
 class ImportRow(ProductFields):

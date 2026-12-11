@@ -45,7 +45,7 @@ def cart(db, make_user):
     creator = make_user("Admin")
 
     def make(lines, ordered_at="2026-10-15 12:00", status="ordered"):
-        c = db.add(Cart(created_by=creator.id))
+        c = db.add(Cart(owner_id=creator.id, created_by=creator.id))
         for user, p, qty in lines:
             db.add(
                 CartItem(

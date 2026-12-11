@@ -35,6 +35,8 @@ class CartCreate(BaseModel):
 class ItemAdd(BaseModel):
     product_id: int
     quantity: Quantity
+    # The cart the client showed the user; 409 cart_changed if routing now differs.
+    expect_cart_id: int | None = None
 
 
 class ItemPatch(BaseModel):
@@ -45,7 +47,6 @@ class RequestFields(BaseModel):
     req_description: Notes | None = None
     req_brand: _opt(100) = None
     req_url: Url | None = None
-    req_preferred_vendor: _opt(100) = None
     req_estimated_price: Money | None = None
     req_notes: Notes | None = None
 
@@ -53,6 +54,16 @@ class RequestFields(BaseModel):
 class RequestIn(RequestFields):
     req_name: text_field(150)
     quantity: Quantity
+    vendor_id: int | None  # required; null = "not sure" -> triage list (FR-REQ-1)
+    expect_cart_id: int | None = None
+
+
+class Route(BaseModel):
+    vendor_id: int | None  # null = back to the triage list (FR-REQ-10)
+
+
+class RouteFromTriage(BaseModel):
+    vendor_id: int
 
 
 class RequestPatch(RequestFields, PatchModel):
@@ -107,7 +118,7 @@ class RequestDetails(BaseModel):
     req_description: str | None
     req_brand: str | None
     req_url: str | None
-    req_preferred_vendor: str | None
+    req_vendor_id: int | None
     req_estimated_price: Decimal | None
     req_notes: str | None
 
@@ -143,11 +154,32 @@ class Totals(BaseModel):
     estimated_cost: Decimal
 
 
+class CartRef(BaseModel):
+    id: int
+    title: str | None
+    owner: UserRef
+
+
+class Added(BaseModel):
+    """POST /items: the line and the cart it was routed to."""
+
+    cart: CartRef
+    item: Item
+
+
+class Requested(BaseModel):
+    """POST /requests and routes: cart None means the triage list."""
+
+    cart: CartRef | None
+    request: Request
+
+
 class CartView(BaseModel):
     id: int
     title: str | None
     target_date: date | None
     status: CartStatus
+    owner: UserRef
     created_by: UserRef
     created_at: datetime
     ordered_by: UserRef | None
@@ -160,6 +192,7 @@ class CartView(BaseModel):
 class CartListItem(BaseModel):
     id: int
     title: str | None
+    owner: UserRef
     status: CartStatus
     created_at: datetime
     ordered_at: datetime | None

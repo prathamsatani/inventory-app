@@ -1,4 +1,4 @@
-"""Open cart: create, view, ETag, items, ownership, cancel.
+"""Open carts: create, view, ETag, items, ownership, cancel.
 
 The helpers at the top are reused by the other cart/catalog test modules.
 Tables are never assumed empty (test_checkout's concurrency test commits data).
@@ -7,6 +7,7 @@ Tables are never assumed empty (test_checkout's concurrency test commits data).
 from decimal import Decimal
 from itertools import count
 
+from src.carts.models import Cart
 from src.db import Session
 from src.notifications.models import Notification
 from src.products.models import Product, Vendor
@@ -36,16 +37,46 @@ def product(db, price="6.15", name=None, v=None, **kw) -> Product:
 
 
 def new_cart(client, as_user, admin, **body) -> int:
+    """Open `admin`'s cart, giving them a vendor first if they own none."""
+    db = Session()
+    if not any(v.owner_id == admin.id for v in db.all(Vendor)):
+        vendor(db, owner_id=admin.id)
     as_user(admin)
     r = client.post(f"{API}/carts", json=body)
     assert r.status_code == 201, r.text
     return r.json()["id"]
 
 
+class Added:
+    """POST /items response; .json() is the line on success (the old shape)."""
+
+    def __init__(self, r):
+        self.r, self.status_code = r, r.status_code
+
+    def json(self):
+        body = self.r.json()
+        return body["item"] if self.status_code == 201 else body
+
+
 def add(client, cart_id, product_id, quantity=1):
-    return client.post(
-        f"{API}/carts/{cart_id}/items",
-        json={"product_id": product_id, "quantity": quantity},
+    """Add via the routed POST /items, expecting `cart_id`: an unowned vendor is
+    first given to that cart's owner, so the product routes there."""
+    db = Session()
+    cart, p = db.get(Cart, cart_id), db.get(Product, product_id)
+    if cart and p:
+        v = db.get(Vendor, p.vendor_id)
+        if v.owner_id is None:
+            v.owner_id = cart.owner_id
+            db.commit()
+    return Added(
+        client.post(
+            f"{API}/items",
+            json={
+                "product_id": product_id,
+                "quantity": quantity,
+                "expect_cart_id": cart_id,
+            },
+        )
     )
 
 
@@ -66,17 +97,15 @@ def test_general_user_cannot_create_cart(client, make_user, as_user):
     assert client.post(f"{API}/carts", json={}).status_code == 403
 
 
-def test_admin_creates_cart_and_everyone_is_notified(client, db, make_user, as_user):
-    general = make_user()
-    cart_id = new_cart(
-        client, as_user, make_user("Admin"), title="Oct", target_date="2026-10-20"
-    )
+def test_admin_creates_cart_and_nobody_is_notified(client, db, make_user, as_user):
+    general, admin = make_user(), make_user("Admin")
+    cart_id = new_cart(client, as_user, admin, title="Oct", target_date="2026-10-20")
     body = client.get(f"{API}/carts/{cart_id}").json()
     assert body["status"] == "open" and body["title"] == "Oct"
+    assert body["owner"]["id"] == admin.id
     assert body["target_date"] == "2026-10-20"
     assert body["totals"] == {"items": 0, "estimated_cost": "0.00"}
-    (note,) = notes(db, general.id, "cart.created")
-    assert note.data["cart"] and note.data["by"]
+    assert not notes(db, general.id, "cart.created")  # FR-NOT-1 suspended
 
 
 def test_second_open_cart_is_rejected(client, make_user, as_user):
@@ -87,38 +116,35 @@ def test_second_open_cart_is_rejected(client, make_user, as_user):
     assert r.json()["error"]["code"] == "open_cart_exists"
 
 
-def test_current_cart_404_when_none_open(client, make_user, as_user):
+def test_open_carts_empty_when_none_open(client, make_user, as_user):
     as_user(make_user())
-    r = client.get(f"{API}/carts/current")
-    assert r.status_code == 404
-    assert r.json()["error"]["code"] == "no_open_cart"
+    r = client.get(f"{API}/carts/open")
+    assert r.status_code == 200 and r.json() == []
 
 
-def test_current_cart_etag_304_and_changes(client, db, make_user, as_user):
+def test_open_carts_etag_304_and_changes(client, db, make_user, as_user):
     admin, general = make_user("Admin"), make_user()
     cart_id = new_cart(client, as_user, admin)
     p = product(db)
     as_user(general)
-    first = client.get(f"{API}/carts/current")
+    first = client.get(f"{API}/carts/open")
     etag = first.headers["ETag"]
-    again = client.get(f"{API}/carts/current", headers={"If-None-Match": etag})
+    again = client.get(f"{API}/carts/open", headers={"If-None-Match": etag})
     assert again.status_code == 304 and again.headers["ETag"] == etag
 
     add(client, cart_id, p.id)
-    changed = client.get(f"{API}/carts/current", headers={"If-None-Match": etag})
+    changed = client.get(f"{API}/carts/open", headers={"If-None-Match": etag})
     assert changed.status_code == 200 and changed.headers["ETag"] != etag
 
     p.price = Decimal("9.99")  # live price change is visible, so the tag moves
     db.commit()
     repriced = client.get(
-        f"{API}/carts/current", headers={"If-None-Match": changed.headers["ETag"]}
+        f"{API}/carts/open", headers={"If-None-Match": changed.headers["ETag"]}
     )
     assert repriced.status_code == 200
 
     as_user(admin)  # same cart, different viewer
-    assert (
-        client.get(f"{API}/carts/current").headers["ETag"] != repriced.headers["ETag"]
-    )
+    assert client.get(f"{API}/carts/open").headers["ETag"] != repriced.headers["ETag"]
 
 
 # --- items ---------------------------------------------------------------------------
@@ -136,7 +162,7 @@ def test_add_item_shape_and_vendor_grouping(client, db, make_user, as_user):
     assert item["subtotal"] == "184.50" and item["can_edit"] is True
     assert item["owner"] == {"id": user.id, "name": "Jane Doe"}
     assert item["request"] is None
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert view["vendors"][0]["vendor"] == {"id": v.id, "name": "Acme Test"}
     assert view["vendors"][0]["subtotal"] == "184.50"
     assert view["totals"] == {"items": 30, "estimated_cost": "184.50"}
@@ -152,7 +178,7 @@ def test_adding_same_product_merges_into_own_line(client, db, make_user, as_user
     other = as_user(make_user())
     third = add(client, cart_id, p.id, 1).json()  # another user: own line
     assert third["id"] != first["id"] and third["owner"]["id"] == other.id
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert len(view["vendors"][0]["items"]) == 2
 
 
@@ -194,7 +220,7 @@ def test_general_user_cannot_touch_others_items(client, db, make_user, as_user):
     url = f"{API}/carts/{cart_id}/items/{item_id}"
     assert client.patch(url, json={"quantity": 3}).status_code == 403
     assert client.delete(url).status_code == 403
-    view = client.get(f"{API}/carts/current").json()
+    (view,) = client.get(f"{API}/carts/open").json()
     assert view["vendors"][0]["items"][0]["can_edit"] is False
 
 
@@ -235,17 +261,19 @@ def test_item_in_other_cart_is_404(client, db, make_user, as_user):
 def test_only_superadmin_cancels_and_cart_is_then_closed(
     client, db, make_user, as_user
 ):
-    cart_id = new_cart(client, as_user, make_user("Admin"))
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
     p = product(db)
     assert client.post(f"{API}/carts/{cart_id}/cancel").status_code == 403
     boss = as_user(make_user("Superadmin"))
     r = client.post(f"{API}/carts/{cart_id}/cancel")
     assert r.status_code == 200 and r.json()["status"] == "cancelled"
     assert audits(db, "cart.cancelled", cart_id)[0].actor_id == boss.id
-    assert add(client, cart_id, p.id).json()["error"]["code"] == "cart_closed"
+    assert add(client, cart_id, p.id).json()["error"]["code"] == "cart_not_open"
     again = client.post(f"{API}/carts/{cart_id}/cancel")
     assert again.status_code == 409
-    # A new cart can be opened once the old one is cancelled.
+    # The owner can open a new cart once the old one is cancelled.
+    as_user(admin)
     assert client.post(f"{API}/carts", json={}).status_code == 201
 
 
