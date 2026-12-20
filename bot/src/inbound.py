@@ -115,7 +115,12 @@ async def process(deps: Deps, msg: dict[str, Any]) -> None:
 # Template buttons (7.10) become ordinary requests to the agent.
 BUTTON_PROMPTS = {
     "show_cart": "What's in the cart?",
-    "review": "Show me the item requests waiting for a decision.",
+    "review": "Show me the item requests waiting for a decision, in my cart and on "
+    "the triage list.",
+}
+REVIEW_PROMPTS = {
+    "cart": "Show me the item requests waiting in my cart (cart_id {}).",
+    "triage": "Show me the item requests on the triage list.",
 }
 
 
@@ -134,7 +139,9 @@ async def _active(
             await run.decide(arg, confirm=action == "confirm")
         elif action == "pick" and arg.isdigit() and (title := run.picked(int(arg))):
             await run.message(f"I pick {title}")
-        elif action in BUTTON_PROMPTS:
+        elif action == "review" and (where := arg.partition(":"))[0] in REVIEW_PROMPTS:
+            await run.message(REVIEW_PROMPTS[where[0]].format(where[2]))
+        elif action in BUTTON_PROMPTS:  # older Review buttons carry only an item id
             await run.message(BUTTON_PROMPTS[action])
         else:
             await wa.send_text(phone, texts.EXPIRED)
