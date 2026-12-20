@@ -39,13 +39,16 @@ export function RequestForm({
         e.preventDefault();
         const f = new FormData(e.currentTarget);
         if (direct) {
-          const url = String(f.get("req_url") ?? "").trim();
+          const url = f.get("req_url");
           const item: Record<string, unknown> = {
             vendor_id: Number(shop),
             name: String(f.get("req_name") ?? "").trim(),
             price: String(f.get("price") ?? "").trim(),
           };
-          if (url) item.url = url;
+          for (const [k, v] of [["url", url], ["brand", f.get("req_brand")], ["description", f.get("req_description")]] as const) {
+            const t = String(v ?? "").trim();
+            if (t) item[k] = t; // brand and description end up in the product's name
+          }
           await run(() => onSubmit({ new_product: item, quantity: Number(f.get("quantity")) }));
           return;
         }
@@ -67,9 +70,9 @@ export function RequestForm({
         <Input label="Item name" name="req_name" required defaultValue={initial?.req_name} placeholder="e.g. Whiteboard markers" error={fields.req_name ?? fields["new_product.name"]} />
         <Input label="Quantity" name="quantity" type="number" min={1} step={1} required defaultValue={initial?.quantity ?? 1} error={fields.quantity} />
       </div>
-      {!direct && <Textarea label="Description" name="req_description" defaultValue={val("req_description")} hint="Size, colour, model, e.g. “Assorted, chisel tip, pack of 12”." error={fields.req_description} />}
+      <Textarea label="Description" name="req_description" defaultValue={val("req_description")} hint="Size, colour, model, e.g. “Assorted, chisel tip, pack of 12”." error={fields.req_description ?? fields["new_product.description"]} />
       <div className="grid gap-3 sm:grid-cols-2">
-        {!direct && <Input label="Brand" name="req_brand" defaultValue={val("req_brand")} hint="e.g. Expo" error={fields.req_brand} />}
+        <Input label="Brand" name="req_brand" defaultValue={val("req_brand")} hint="e.g. Expo" error={fields.req_brand ?? fields["new_product.brand"]} />
         {!initial && (
           <Select label="Shop" name="vendor_id" value={shop} onChange={(e) => setShop(e.target.value)} hint="The shop decides whose cart it goes to." error={fields.vendor_id ?? fields["new_product.vendor_id"]}>
             <option value="">Not sure (an Admin places it)</option>

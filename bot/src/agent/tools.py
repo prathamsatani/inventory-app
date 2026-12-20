@@ -551,19 +551,43 @@ async def request_item(ctx: Ctx, a: Json) -> Planned:
         )
     v = await _vendor(ctx, pick)
     cart = await _vendor_cart(ctx, v, f"“{name}”")
-    price = a.get("price") or a.get("estimated_price")  # the form sends the estimate
-    if price in (None, ""):
-        raise ToolError(f"What does “{name}” cost at {v['name']}?")
-    item = {"vendor_id": v["id"], "name": name[:150], "price": str(price)}
-    if body.get("req_url"):
-        item["url"] = body["req_url"]
-    what = f"{qty} x “{name}” at {ctx.money(price)} each"
+    # A product has no brand or description: they go in its name (as the API does).
+    full = name
+    brand, about = body.get("req_brand"), body.get("req_description")
+    if brand and brand.casefold() not in full.casefold():
+        full = f"{brand} {full}"
+    if about:
+        full = f"{full} ({about})"
+    full = full[:150]
+    page = await ctx.api("GET", "/products", params={"q": full, "limit": 50})
+    known = next(
+        (
+            p
+            for p in page["items"]
+            if p["vendor"]["id"] == v["id"] and p["name"].casefold() == full.casefold()
+        ),
+        None,
+    )
+    if known:  # already in the catalog: added at the catalog's price
+        add = {"product_id": known["id"]}
+        price = known["price"]
+    else:
+        price = a.get("price")
+        if price in (None, ""):
+            price = a.get("estimated_price")  # the form sends the estimate
+        if price in (None, ""):
+            raise ToolError(f"What does “{name}” cost at {v['name']}?")
+        item = {"vendor_id": v["id"], "name": full, "price": str(price)}
+        if body.get("req_url"):
+            item["url"] = body["req_url"]
+        add = {"new_product": item}
+    what = f"{qty} x “{full}” at {ctx.money(price)} each"
     return Planned(
         "POST",
         "/items",
-        {"new_product": item, "quantity": qty, "expect_cart_id": cart["id"]},
+        {**add, "quantity": qty, "expect_cart_id": cart["id"]},
         f"Add {what} — {v['name']}, to {_cart_group(cart)}",
-        f"Added {qty} x “{name}” to {cart.get('title') or 'the cart'}",
+        f"Added {qty} x “{full}” to {cart.get('title') or 'the cart'}",
         group=_cart_group(cart),
         line=f"Add: {what} — {v['name']}",
     )

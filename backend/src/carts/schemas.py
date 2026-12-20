@@ -39,6 +39,17 @@ class NewItem(BaseModel):
     name: text_field(150)
     price: Money
     url: Url | None = None
+    # A product has no brand or description: they are kept in its name.
+    brand: _opt(100) = None
+    description: _opt(500) = None
+
+    def product_name(self) -> str:
+        name = self.name
+        if self.brand and self.brand.casefold() not in name.casefold():
+            name = f"{self.brand} {name}"
+        if self.description:
+            name = f"{name} ({self.description})"
+        return name[:150]
 
 
 class ItemAdd(BaseModel):
