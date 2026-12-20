@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 from src import texts
 from src.outbound import OUTSIDE_WINDOW, Dispatcher, render
+from src.whatsapp import templates
 from src.whatsapp.client import WhatsAppError
 from tests.conftest import say, tap
 from tests.fakes import ADMIN_PERMS, FAKE_REPLY
@@ -197,3 +198,13 @@ async def test_vendor_unowned_template_carries_vendor_and_reason(deps):
     await Dispatcher(deps).deliver(item)
     [sent] = deps.wa.sent
     assert sent.template == ("vendor_unowned", ["Costco", "released"], [])
+
+
+def test_review_button_says_where_the_request_is():
+    item = {"type": "request.submitted", "data": {"item_id": 7}}
+    assert templates.button_payloads({**item, "entity": {"type": "cart", "id": 3}}) == [
+        "review:cart:3"
+    ]
+    assert templates.button_payloads(
+        {**item, "entity": {"type": "triage", "id": 7}}
+    ) == ["review:triage"]

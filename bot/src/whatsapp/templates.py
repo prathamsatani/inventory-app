@@ -145,7 +145,12 @@ def button_payloads(item: dict[str, Any]) -> list[str]:
     if kind == "member.join_requested" and isinstance(d.get("user_id"), int):
         return [f"approve:{d['user_id']}", f"deny:{d['user_id']}"]
     if kind == "request.submitted":
-        return [f"review:{d.get('item_id')}"]
+        # The request lands in an Admin's cart or on the triage list; say which, so the
+        # agent looks in the right place.
+        e = item.get("entity") or {}
+        return [
+            f"review:cart:{e['id']}" if e.get("type") == "cart" else "review:triage"
+        ]
     if kind == "cart.created":
         return ["show_cart"]
     return []
