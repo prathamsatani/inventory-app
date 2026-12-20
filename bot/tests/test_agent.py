@@ -339,3 +339,41 @@ def test_retry_delay_reads_google_retry_info():
     assert _retry_delay("{'@type': '…RetryInfo', 'retryDelay': '17s'}") == 18
     assert _retry_delay('{"retryDelay": "55s"}') == 30  # capped to fit a turn
     assert _retry_delay("no retry info") == 20
+
+
+async def test_request_for_a_catalog_product_adds_it_at_the_catalog_price(deps, worker):
+    _, oat = setup(deps)
+    deps.llm.then(
+        calls(
+            (
+                "request_item",
+                {"name": "oat MILK", "quantity": 1, "price": 0.5, "vendor": "1"},
+            )
+        )
+    )
+    [ask] = await say(deps, worker, ME, "oat milk from costco, 50 cents")
+    assert "at $3.49 each" in ask.body
+    await tap(deps, worker, ME, ask.payloads[0])
+    [ln] = deps.backend.lines
+    assert ln["product_id"] == oat
+
+
+async def test_request_keeps_brand_and_takes_a_zero_price(deps, worker):
+    setup(deps)
+    deps.llm.then(
+        calls(
+            (
+                "request_item",
+                {
+                    "name": "olive oil",
+                    "brand": "Kirkland",
+                    "quantity": 1,
+                    "price": 0,
+                    "estimated_price": 9,
+                    "vendor": "1",
+                },
+            )
+        )
+    )
+    [ask] = await say(deps, worker, ME, "free kirkland olive oil sample from costco")
+    assert "“Kirkland olive oil” at $0.00 each" in ask.body

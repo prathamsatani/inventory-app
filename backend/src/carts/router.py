@@ -240,6 +240,11 @@ def add_item(
     first, no Admin approval needed. FR-CART-5: add to the user's existing line. A concurrent
     add of the same product fails on the line's unique marker (or _v), and a
     concurrent owner change on the vendor check; the retry merges or re-routes."""
+    if data.new_product is not None and not has_permission(user, "request:create"):
+        # Making a product is a request that needs no approval: same permission.
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Missing permission: request:create"
+        )
     for attempt in range(2):
         product = (
             db.get(Product, data.product_id)

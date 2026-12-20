@@ -336,3 +336,41 @@ def test_summary_csv_neutralises_formulas(client, db, make_user, as_user):
     add(client, cart_id, product(db, name="=SUM(A1)").id)
     r = client.get(f"{API}/carts/{cart_id}/summary.csv")
     assert ",'=SUM(A1)," in r.text
+
+
+def _owned_vendor(client, db, as_user, make_user):
+    admin = make_user("Admin")
+    new_cart(client, as_user, admin)
+    return next(v for v in Session().all(Vendor) if v.owner_id == admin.id)
+
+
+def test_new_product_keeps_brand_and_description_in_its_name(
+    client, db, make_user, as_user
+):
+    v = _owned_vendor(client, db, as_user, make_user)
+    as_user(make_user())
+    r = _new(client, v, name="olive oil", brand="Kirkland", description="1 L")
+    assert r.status_code == 201, r.text
+    names = [p.name for p in Session().all(Product) if p.vendor_id == v.id]
+    assert names == ["Kirkland olive oil (1 L)"]
+
+
+def test_new_product_matching_an_inactive_one_is_refused(
+    client, db, make_user, as_user
+):
+    v = _owned_vendor(client, db, as_user, make_user)
+    product(db, name="Desk lamp", v=v, is_active=False)
+    as_user(make_user())
+    r = _new(client, v, name="desk lamp")
+    assert r.status_code == 422 and "Desk lamp" in r.text
+
+
+def test_new_product_needs_request_create(client, db, make_user, as_user):
+    v = _owned_vendor(client, db, as_user, make_user)
+    member = make_user()
+    as_user(make_user("Superadmin"))
+    url = f"{API}/users/{member.id}/overrides/request:create"
+    assert client.put(url, json={"allow": False}).status_code == 200
+    as_user(member)
+    assert _new(client, v).status_code == 403
+    assert not [p for p in Session().all(Product) if p.vendor_id == v.id]

@@ -330,23 +330,32 @@ def find_or_create_product(
 ) -> Product:
     """The vendor's product of that name (case ignored), else a new one made for
     the member: their add needs no catalog:manage and no Admin approval."""
-    name = data.name.casefold()
+    name = data.product_name()
     found = next(
         (
             p
             for p in db.all(Product)
-            if p.vendor_id == data.vendor_id and p.name.casefold() == name
+            if p.vendor_id == data.vendor_id and p.name.casefold() == name.casefold()
         ),
         None,
     )
     if found is not None:
+        if not found.is_active:  # the name is taken, so no new product either
+            raise err(
+                422,
+                "product_inactive",
+                f"{found.name} is no longer available from this shop.",
+            )
         return found
     vendor = db.get(Vendor, data.vendor_id)
     if vendor is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor not found.")
     if vendor.is_active:
         route(db, vendor)  # before creating: _unowned commits the session
-    return create_product(db, ProductIn(**data.model_dump()), user, request)[0]
+    fields = ProductIn(
+        vendor_id=data.vendor_id, name=name, price=data.price, url=data.url
+    )
+    return create_product(db, fields, user, request)[0]
 
 
 def _request_json(item: CartItem) -> dict:
