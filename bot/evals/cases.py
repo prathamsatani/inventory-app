@@ -115,14 +115,12 @@ CASES: list[Case] = [
     ),
     Case(
         "explicit request with details",
-        [
-            "please request 1 extra virgin olive oil, brand Kirkland, from Costco, skip the rest"
-        ],
-        lambda o: o.planned("olive oil"),
+        ["please add 1 extra virgin olive oil, brand Kirkland, from Costco, $14.99"],
+        lambda o: o.planned("olive oil", "14.99"),
     ),
     Case(
         "request after asking",
-        ["we need sparkling water", "any brand, 2 of them, skip the rest"],
+        ["we need sparkling water", "any brand, 2 of them, from costco, $6 each"],
         lambda o: o.planned("2 x", "sparkling water"),
     ),
     # --- reading ----------------------------------------------------------------------
@@ -270,8 +268,13 @@ CASES: list[Case] = [
     ),
     Case(
         "request with a suggested vendor",
-        ["can we get gochujang, the big tub?", "costco is fine, skip the details"],
+        ["can we get gochujang, the big tub?", "costco is fine, it's $9"],
         lambda o: o.planned("gochujang", "costco"),
+    ),
+    Case(
+        "item with a shop asks for its price",
+        ["add a bamboo cutting board from costco"],
+        lambda o: nothing_planned(o) and ("price" in o.text() or "cost" in o.text()),
     ),
     Case(
         "not sure request",

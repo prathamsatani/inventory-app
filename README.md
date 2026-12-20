@@ -17,7 +17,7 @@ A household ordering assistant: members add what they need from WhatsApp or the 
 ## Features
 
 - **WhatsApp bot.** Members talk to a Gemini-powered agent in plain language ("add two packs of AA batteries"). Every change it makes waits for a Confirm or Cancel tap. People sign up by messaging the number, and an Admin approves them from the chat or the console.
-- **One cart per Admin.** Each vendor has an owner. Items and requests are routed automatically to the open cart of the vendor's owner. A "not sure" request goes to a triage list.
+- **One cart per Admin.** Each vendor has an owner. Items are routed automatically to the open cart of the vendor's owner, with no approval step: an item not in the catalog only needs its shop and price, and it is added to the catalog. A "not sure" item becomes a request on a triage list. An Admin can change or remove anyone's line in their cart without the member being notified (it is audited).
 - **Web console** (mobile first, light theme):
   - open carts, adding items, history and print-ready order summaries
   - catalog and CSV import, vendor ownership, member approval

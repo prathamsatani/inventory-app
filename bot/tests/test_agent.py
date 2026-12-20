@@ -120,18 +120,32 @@ async def test_two_changes_in_one_confirmation(deps, worker):
             ("add_item", {"product_id": oat, "quantity": 1}),
             (
                 "request_item",
-                {"name": "dish soap", "quantity": 1, "brand": "Dawn", "vendor": "1"},
+                {"name": "dish soap", "quantity": 1, "price": 2.5, "vendor": "1"},
             ),
         )
     )
     [ask] = await say(deps, worker, ME, "oat milk and dawn dish soap")
     assert "Weekly groceries (Pooja)\n  - 1 x Oat milk ($3.49 each)\n" in ask.body
-    assert "  - Request: 1 x “dish soap” (brand Dawn) — Costco" in ask.body
+    assert "  - Add: 1 x “dish soap” at $2.50 each — Costco" in ask.body
     [done] = await tap(deps, worker, ME, ask.payloads[0])
     assert done.body.startswith(
-        "Done. Added 1 x Oat milk to Weekly groceries.\nAsked for 1 x “dish soap”"
+        "Done. Added 1 x Oat milk to Weekly groceries.\nAdded 1 x “dish soap”"
     )
-    assert deps.backend.requests[0]["req_brand"] == "Dawn"
+    assert deps.backend.requests == [] and len(deps.backend.lines) == 2
+
+
+async def test_request_with_a_shop_needs_a_price(deps, worker):
+    setup(deps)
+    deps.llm.then(
+        calls(("request_item", {"name": "soap", "quantity": 1, "vendor": "1"})),
+        text("How much is it?"),
+    )
+    await say(deps, worker, ME, "soap from costco")
+    [resp] = [
+        p["function_response"]["response"]
+        for p in deps.store.conversation(ME)["contents"][-2]["parts"]
+    ]
+    assert "cost" in resp["error"] and deps.backend.lines == []
 
 
 async def test_member_cannot_change_someone_elses_line(deps, worker):

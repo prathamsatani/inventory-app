@@ -518,6 +518,12 @@ class FakeBackend:
                 raise ApiError(404, {"code": None, "message": "Not found."})
             return self._product_out(p)
         if method == "POST" and path == "/items":
+            if np := body.get("new_product"):  # made on the fly (no approval)
+                v = next(x for x in self.vendors if x["id"] == np["vendor_id"])
+                pid = self.product(
+                    np["name"], np["price"], v["name"], vendor_id=v["id"]
+                )
+                body = {**body, "product_id": pid}
             p = self.products[body["product_id"]]
             cart = self._route(p["vendor"]["id"])
             self._expect(cart, body)
