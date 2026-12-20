@@ -119,7 +119,9 @@ BUTTON_PROMPTS = {
     "the triage list.",
 }
 REVIEW_PROMPTS = {
-    "cart": "Show me the item requests waiting in my cart (cart_id {}).",
+    # The id is from when the notification was sent: that cart may be closed by now.
+    "cart": "Show me the item requests waiting in my cart (cart_id {}). If that cart "
+    "isn't open any more, show those in my open cart and on the triage list instead.",
     "triage": "Show me the item requests on the triage list.",
 }
 
