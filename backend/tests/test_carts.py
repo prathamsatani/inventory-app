@@ -224,7 +224,7 @@ def test_general_user_cannot_touch_others_items(client, db, make_user, as_user):
     assert view["vendors"][0]["items"][0]["can_edit"] is False
 
 
-def test_admin_edit_notifies_owner_and_audits(client, db, make_user, as_user):
+def test_admin_edit_is_silent_but_audited(client, db, make_user, as_user):
     admin = make_user("Admin")
     cart_id = new_cart(client, as_user, admin)
     p = product(db)
@@ -237,12 +237,58 @@ def test_admin_edit_notifies_owner_and_audits(client, db, make_user, as_user):
     (row,) = audits(db, "item.changed_by_admin", item_id)
     assert row.actor_id == admin.id
     assert row.before == {"quantity": 2} and row.after == {"quantity": 5}
-    (note,) = notes(db, owner.id, "item.changed_by_admin")
-    assert note.data["product"] == p.name and "2" in note.data["change"]
+    assert not notes(db, owner.id, "item.changed_by_admin")
 
     assert client.delete(url).status_code == 204
     assert audits(db, "item.removed_by_admin", item_id)
-    assert len(notes(db, owner.id, "item.removed_by_admin")) == 1
+    assert not notes(db, owner.id, "item.removed_by_admin")
+
+
+def _new(client, v, name="Desk lamp", price="19.99", quantity=1, **kw):
+    item = {"vendor_id": v.id, "name": name, "price": price, **kw}
+    return client.post(f"{API}/items", json={"new_product": item, "quantity": quantity})
+
+
+def test_member_adds_new_product_straight_to_owner_cart(client, db, make_user, as_user):
+    admin = make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    v = next(v for v in db.all(Vendor) if v.owner_id == admin.id)
+    member = as_user(make_user())
+    r = _new(client, v, url="https://example.com/lamp")
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["cart"]["id"] == cart_id and body["item"]["quantity"] == 1
+    (p,) = [p for p in Session().all(Product) if p.vendor_id == v.id]
+    assert p.name == "Desk lamp" and p.price == Decimal("19.99")
+    assert audits(db, "catalog.product_created", p.id)[0].actor_id == member.id
+    assert not notes(db, admin.id, "request.submitted")
+
+    r = _new(client, v, name="desk LAMP", price="5", quantity=2)  # same product
+    assert r.status_code == 201 and r.json()["item"]["quantity"] == 3
+    assert len([p for p in Session().all(Product) if p.vendor_id == v.id]) == 1
+
+
+def test_new_product_needs_price_and_one_product(client, db, make_user, as_user):
+    v = vendor(db)
+    as_user(make_user())
+    r = client.post(
+        f"{API}/items",
+        json={"new_product": {"vendor_id": v.id, "name": "X"}, "quantity": 1},
+    )
+    assert r.status_code == 422
+    assert client.post(f"{API}/items", json={"quantity": 1}).status_code == 422
+    both = {
+        "product_id": 1,
+        "new_product": {"vendor_id": v.id, "name": "X", "price": "1"},
+    }
+    assert client.post(f"{API}/items", json={**both, "quantity": 1}).status_code == 422
+
+
+def test_new_product_for_unowned_vendor_creates_nothing(client, db, make_user, as_user):
+    v = vendor(db)
+    as_user(make_user())
+    assert _new(client, v).status_code == 422
+    assert not [p for p in Session().all(Product) if p.vendor_id == v.id]
 
 
 def test_item_in_other_cart_is_404(client, db, make_user, as_user):

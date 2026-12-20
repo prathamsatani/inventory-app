@@ -231,15 +231,21 @@ def cancel_cart(
 @router.post("/items", response_model=s.Added, status_code=status.HTTP_201_CREATED)
 def add_item(
     data: s.ItemAdd,
+    request: Request,
     user: User = Depends(cart_edit_own),
     db: Session = Depends(get_db),
 ):
     """Add a product to the open cart of its vendor's owner (FR-OWN-10): the client
-    never names the cart. FR-CART-5: add to the user's existing line. A concurrent
+    never names the cart. With new_product, a product not in the catalog is created
+    first, no Admin approval needed. FR-CART-5: add to the user's existing line. A concurrent
     add of the same product fails on the line's unique marker (or _v), and a
     concurrent owner change on the vendor check; the retry merges or re-routes."""
     for attempt in range(2):
-        product = db.get(Product, data.product_id)
+        product = (
+            db.get(Product, data.product_id)
+            if data.new_product is None
+            else service.find_or_create_product(db, data.new_product, user, request)
+        )
         if product is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Product not found.")
         vendor = db.get(Vendor, product.vendor_id)

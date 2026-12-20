@@ -289,8 +289,7 @@ def change_quantity(
     by_admin = check_owner_or_manager(item, user, cart)
     before = item.quantity
     item.quantity = qty  # one UPDATE statement; concurrent edits: last wins (NFR-REL-3)
-    if by_admin and before != qty:
-        name = _product_name(db, item)
+    if by_admin and before != qty:  # silent for the member; audited only
         log(
             db,
             user.id,
@@ -301,27 +300,13 @@ def change_quantity(
             after={"quantity": qty},
             request=request,
         )
-        notify(
-            db,
-            [item.user_id],
-            "item.changed_by_admin",
-            f"{user.fname} {user.lname} changed your {name} in {label(cart)} from {before} to {qty}.",
-            "cart",
-            cart.id,
-            data={
-                "by": f"{user.fname} {user.lname}",
-                "product": name,
-                "change": f"quantity {before} → {qty}",
-                "cart": label(cart),
-            },
-        )
 
 
 def remove_item(
     db: Session, cart: Cart, item: CartItem, user: User, request: Request
 ) -> None:
     by_admin = check_owner_or_manager(item, user, cart)
-    if by_admin:
+    if by_admin:  # silent for the member; audited only
         name = _product_name(db, item)
         log(
             db,
@@ -337,21 +322,31 @@ def remove_item(
             },
             request=request,
         )
-        notify(
-            db,
-            [item.user_id],
-            "item.removed_by_admin",
-            f"{user.fname} {user.lname} removed your {name} (x{item.quantity}) from {label(cart)}.",
-            "cart",
-            cart.id,
-            data={
-                "by": f"{user.fname} {user.lname}",
-                "product": name,
-                "change": "removed",
-                "cart": label(cart),
-            },
-        )
     db.delete(item)
+
+
+def find_or_create_product(
+    db: Session, data: s.NewItem, user: User, request: Request
+) -> Product:
+    """The vendor's product of that name (case ignored), else a new one made for
+    the member: their add needs no catalog:manage and no Admin approval."""
+    name = data.name.casefold()
+    found = next(
+        (
+            p
+            for p in db.all(Product)
+            if p.vendor_id == data.vendor_id and p.name.casefold() == name
+        ),
+        None,
+    )
+    if found is not None:
+        return found
+    vendor = db.get(Vendor, data.vendor_id)
+    if vendor is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor not found.")
+    if vendor.is_active:
+        route(db, vendor)  # before creating: _unowned commits the session
+    return create_product(db, ProductIn(**data.model_dump()), user, request)[0]
 
 
 def _request_json(item: CartItem) -> dict:

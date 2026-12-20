@@ -506,14 +506,16 @@ async def _vendor_cart(ctx: Ctx, vendor: Json, what: str) -> Json:
 @tool(
     "request_item",
     "write",
-    "Ask for something that isn't in the catalog. vendor: the vendor_id of the shop "
-    "that should sell it (suggest one from list_vendors), or not_sure to put it on "
-    "the list for an Admin to place. Optional details help the Admin find it.",
+    "Add something that isn't in the catalog. vendor: the vendor_id of the shop "
+    "that sells it (suggest one from list_vendors): it goes straight into that "
+    "shop's cart, no approval, and needs its price. Or not_sure to put it on the "
+    "list for an Admin to place; then optional details help the Admin find it.",
     obj(
         ("name", "quantity", "vendor"),
         name=STR,
         quantity=QTY,
         vendor={**STR, "description": f"a vendor_id, or {NOT_SURE}"},
+        price={**MONEY, "description": "unit price; required with a shop"},
         **REQUEST_PROPS,
     ),
     perm="request:create",
@@ -549,14 +551,21 @@ async def request_item(ctx: Ctx, a: Json) -> Planned:
         )
     v = await _vendor(ctx, pick)
     cart = await _vendor_cart(ctx, v, f"“{name}”")
+    price = a.get("price") or a.get("estimated_price")  # the form sends the estimate
+    if price in (None, ""):
+        raise ToolError(f"What does “{name}” cost at {v['name']}?")
+    item = {"vendor_id": v["id"], "name": name[:150], "price": str(price)}
+    if body.get("req_url"):
+        item["url"] = body["req_url"]
+    what = f"{qty} x “{name}” at {ctx.money(price)} each"
     return Planned(
         "POST",
-        "/requests",
-        {**body, "vendor_id": v["id"], "expect_cart_id": cart["id"]},
-        f"Ask for {what} — {v['name']}, in {_cart_group(cart)}",
-        f"Asked for {qty} x “{name}”. An Admin will add it or let you know",
+        "/items",
+        {"new_product": item, "quantity": qty, "expect_cart_id": cart["id"]},
+        f"Add {what} — {v['name']}, to {_cart_group(cart)}",
+        f"Added {qty} x “{name}” to {cart.get('title') or 'the cart'}",
         group=_cart_group(cart),
-        line=f"Request: {what} — {v['name']}",
+        line=f"Add: {what} — {v['name']}",
     )
 
 

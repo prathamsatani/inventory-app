@@ -105,10 +105,12 @@ async def test_request_form_runs_without_confirm(deps, worker):
         estimated_price="4.5",
         preferred_vendor="COSTCO",
     )
-    assert done.body.startswith("Done. Asked for 2 x “Dish soap”")
-    [r] = deps.backend.requests  # the shop's name matched: into its owner's cart
-    assert (r["req_name"], r["quantity"], r["req_brand"]) == ("Dish soap", 2, "Dawn")
-    assert r["req_url"] is None and r["req_estimated_price"] == "4.5"
+    assert done.body.startswith("Done. Added 2 x “Dish soap”")
+    # The shop's name matched: straight into its owner's cart, the estimate as price.
+    assert deps.backend.requests == []
+    [ln] = deps.backend.lines
+    p = deps.backend.products[ln["product_id"]]
+    assert (p["name"], p["price"], ln["quantity"]) == ("Dish soap", "4.5", 2)
 
 
 async def test_failed_form_check_says_why_and_sends_it_again(deps, worker):

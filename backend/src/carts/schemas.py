@@ -32,11 +32,27 @@ class CartCreate(BaseModel):
     target_date: date | None = None
 
 
+class NewItem(BaseModel):
+    """A product a member adds that isn't in the catalog yet: it is created on the fly."""
+
+    vendor_id: int
+    name: text_field(150)
+    price: Money
+    url: Url | None = None
+
+
 class ItemAdd(BaseModel):
-    product_id: int
+    product_id: int | None = None
+    new_product: NewItem | None = None
     quantity: Quantity
     # The cart the client showed the user; 409 cart_changed if routing now differs.
     expect_cart_id: int | None = None
+
+    @model_validator(mode="after")
+    def _one_product(self):
+        if (self.product_id is None) == (self.new_product is None):
+            raise ValueError("Give exactly one of product_id or new_product.")
+        return self
 
 
 class ItemPatch(BaseModel):

@@ -7,8 +7,9 @@ import { Button, FormError, Input, Select, Textarea } from "@/components/ui";
 
 const OPTIONAL = ["req_description", "req_brand", "req_url", "req_estimated_price", "req_notes"] as const;
 
-/** Create/edit form for an item request. onSubmit receives the API body; throw ApiError to show errors.
- * New requests pick a shop (which decides the cart) or "Not sure" (the triage list); the shop can't be edited. */
+/** Create/edit form for an item not in the catalog. onSubmit receives the API body; throw ApiError to show errors.
+ * With a shop picked, it is a direct add (POST /items with new_product: name, price, link; no approval).
+ * "Not sure" makes a request for the triage list; editing a request keeps the full request form. */
 export function RequestForm({
   initial,
   submitLabel,
@@ -25,6 +26,8 @@ export function RequestForm({
   const val = (k: (typeof OPTIONAL)[number]) => initial?.[k] ?? "";
   const { data: vendors } = useApi<Page<Vendor>>(initial ? null : "/vendors?limit=200");
   const owned = vendors?.items.filter((v) => v.is_active && v.owner) ?? [];
+  const [shop, setShop] = useState("");
+  const direct = !initial && shop !== "";
   return (
     <form
       className="space-y-3"
@@ -35,6 +38,17 @@ export function RequestForm({
       onSubmit={async (e) => {
         e.preventDefault();
         const f = new FormData(e.currentTarget);
+        if (direct) {
+          const url = String(f.get("req_url") ?? "").trim();
+          const item: Record<string, unknown> = {
+            vendor_id: Number(shop),
+            name: String(f.get("req_name") ?? "").trim(),
+            price: String(f.get("price") ?? "").trim(),
+          };
+          if (url) item.url = url;
+          await run(() => onSubmit({ new_product: item, quantity: Number(f.get("quantity")) }));
+          return;
+        }
         const body: Record<string, unknown> = {
           req_name: String(f.get("req_name") ?? "").trim(),
           quantity: Number(f.get("quantity")),
@@ -50,14 +64,14 @@ export function RequestForm({
     >
       <FormError message={error} />
       <div className="grid gap-3 sm:grid-cols-[1fr_6rem]">
-        <Input label="Item name" name="req_name" required defaultValue={initial?.req_name} placeholder="e.g. Whiteboard markers" error={fields.req_name} />
+        <Input label="Item name" name="req_name" required defaultValue={initial?.req_name} placeholder="e.g. Whiteboard markers" error={fields.req_name ?? fields["new_product.name"]} />
         <Input label="Quantity" name="quantity" type="number" min={1} step={1} required defaultValue={initial?.quantity ?? 1} error={fields.quantity} />
       </div>
-      <Textarea label="Description" name="req_description" defaultValue={val("req_description")} hint="Size, colour, model, e.g. “Assorted, chisel tip, pack of 12”." error={fields.req_description} />
+      {!direct && <Textarea label="Description" name="req_description" defaultValue={val("req_description")} hint="Size, colour, model, e.g. “Assorted, chisel tip, pack of 12”." error={fields.req_description} />}
       <div className="grid gap-3 sm:grid-cols-2">
-        <Input label="Brand" name="req_brand" defaultValue={val("req_brand")} hint="e.g. Expo" error={fields.req_brand} />
+        {!direct && <Input label="Brand" name="req_brand" defaultValue={val("req_brand")} hint="e.g. Expo" error={fields.req_brand} />}
         {!initial && (
-          <Select label="Shop" name="vendor_id" defaultValue="" hint="The shop decides whose cart it goes to." error={fields.vendor_id}>
+          <Select label="Shop" name="vendor_id" value={shop} onChange={(e) => setShop(e.target.value)} hint="The shop decides whose cart it goes to." error={fields.vendor_id ?? fields["new_product.vendor_id"]}>
             <option value="">Not sure (an Admin places it)</option>
             {owned.map((v) => (
               <option key={v.id} value={v.id}>
@@ -66,11 +80,15 @@ export function RequestForm({
             ))}
           </Select>
         )}
-        <Input label="Link" name="req_url" type="url" defaultValue={val("req_url")} hint="Product page URL" error={fields.req_url} />
-        <Input label="Estimated price (USD)" name="req_estimated_price" inputMode="decimal" defaultValue={val("req_estimated_price")} hint="e.g. 12.50" error={fields.req_estimated_price} />
+        <Input label="Link" name="req_url" type="url" defaultValue={val("req_url")} hint="Product page URL" error={fields.req_url ?? fields["new_product.url"]} />
+        {direct ? (
+          <Input label="Price (USD)" name="price" inputMode="decimal" required hint="Price each, e.g. 12.50" error={fields["new_product.price"]} />
+        ) : (
+          <Input label="Estimated price (USD)" name="req_estimated_price" inputMode="decimal" defaultValue={val("req_estimated_price")} hint="e.g. 12.50" error={fields.req_estimated_price} />
+        )}
       </div>
-      <Textarea label="Notes" name="req_notes" defaultValue={val("req_notes")} error={fields.req_notes} />
-      {onlyName && (
+      {!direct && <Textarea label="Notes" name="req_notes" defaultValue={val("req_notes")} error={fields.req_notes} />}
+      {onlyName && !direct && (
         <p role="status" className="rounded-md bg-warning-bg px-3 py-2 text-sm text-warning-fg">
           Only the name is filled in. Adding a brand, link or price helps the admin find the right product faster.
         </p>

@@ -26,10 +26,12 @@ Facts
 or people.
 - When a description matches several products, call ask_user_to_choose with them. \
 When nothing in the catalog matches, offer to request the item with request_item.
-- For an item request, ask once for useful optional details (brand, size, link, \
-rough price, notes) and accept "skip". It needs a shop: call list_vendors, suggest \
-the one that most likely sells it and let the member pick another or say "not \
-sure" (then it goes to the triage list for an Admin to place). If open_form is available and \
+- For an item not in the catalog (request_item), it needs a shop: call \
+list_vendors, suggest the one that most likely sells it and let the member pick \
+another or say "not sure". With a shop it goes straight into that cart, no \
+approval: ask for its price (required) and a link if they have one. With "not \
+sure" it goes to the triage list for an Admin to place: ask once for useful \
+optional details (brand, size, link, rough price, notes) and accept "skip". If open_form is available and \
 the member gave little more than a name, send the request_item form instead; the \
 same for an Admin adding a catalog product (add_product form).
 - A photo: search the catalog for what it shows; if nothing matches, offer an item \

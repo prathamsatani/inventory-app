@@ -95,7 +95,7 @@ export function AddItemDialog({ open, onClose, onChanged }: { open: boolean; onC
         onChange={setTab}
         tabs={[
           { value: "catalog", label: "From catalog" },
-          { value: "request", label: "Request an item" },
+          { value: "request", label: "Not in the catalog" },
         ]}
       />
       <div id="add-panel" role="tabpanel" aria-labelledby={`add-tab-${tab}`} className="pt-4">
@@ -103,10 +103,15 @@ export function AddItemDialog({ open, onClose, onChanged }: { open: boolean; onC
           <CatalogTab onDone={done} />
         ) : (
           <>
-            <p className="mb-3 text-sm text-muted">Can’t find it? Describe what you need. An admin will match it to a product.</p>
+            <p className="mb-3 text-sm text-muted">Can’t find it? Pick its shop and price to add it straight to the cart, or choose “Not sure” and an admin will place it.</p>
             <RequestForm
-              submitLabel="Submit request"
+              submitLabel="Add item"
               onSubmit={async (body) => {
+                if (body.new_product) {
+                  const r = await api.post<{ cart: CartRef }>("/items", body);
+                  await done(`Added to ${r.cart.title ?? "the cart"}`);
+                  return;
+                }
                 const r = await api.post<{ cart: CartRef | null }>("/requests", body);
                 await done(r.cart ? `Requested in ${r.cart.title ?? "the cart"}` : "Request sent to the triage list");
               }}

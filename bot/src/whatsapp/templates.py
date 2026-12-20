@@ -40,13 +40,6 @@ TEMPLATES = (
         types=("cart.checked_out",),
     ),
     Template(
-        "item_changed",
-        "Your item {{1}} in the shared cart was changed by {{2}}: {{3}}. "
-        "Reply here if you have questions.",
-        ("Oat milk", "Priya Shah", "quantity 2 → 1"),
-        types=("item.changed_by_admin", "item.removed_by_admin"),
-    ),
-    Template(
         "request_resolved",
         "Your request “{{1}}” was added to the shared cart as {{2}} ({{3}} each). "
         "Reply here to change it.",
@@ -119,8 +112,6 @@ def parameters(item: dict[str, Any], currency: str) -> list[str] | None:
             d.get("by"),
             money(d.get("total"), currency),
         ],
-        "item.changed_by_admin": [d.get("product"), d.get("by"), d.get("change")],
-        "item.removed_by_admin": [d.get("product"), d.get("by"), d.get("change")],
         "request.resolved": [
             d.get("request"),
             d.get("product"),
