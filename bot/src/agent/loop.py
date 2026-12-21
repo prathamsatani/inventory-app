@@ -200,6 +200,9 @@ class Run:
             await self.loop(doc, names)
         finally:
             doc["names"] = names.known
+            last = doc["contents"][-1] if doc["contents"] else {}
+            if any("function_call" in p for p in last.get("parts", [])):
+                doc["contents"].pop()  # never save a call without its response
             self.save(doc)
 
     async def loop(self, doc: dict, names: Names) -> None:
@@ -289,6 +292,8 @@ class Run:
                 return {"error": str(e)}
             except ApiError as e:
                 return {"error": T.explain(e, ctx.person)}
+            except BackendUnavailable:
+                return {"error": texts.ERRORS["server"]}
             except (TypeError, ValueError, KeyError):
                 log.exception("tool %s failed on its arguments", call.name)
                 return {"error": "Those details didn't work. Please check them."}

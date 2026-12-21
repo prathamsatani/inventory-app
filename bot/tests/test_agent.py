@@ -3,6 +3,7 @@
 from src import texts
 from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.loop import PHOTO_PLACEHOLDER, whatsapp_format
+from src.backend import BackendUnavailable
 from tests.conftest import make_settings, receive, say, tap
 from tests.fakes import ADMIN_PERMS, calls, text
 
@@ -278,6 +279,15 @@ async def test_too_many_model_calls(deps, worker):
     deps.llm.then(calls(("get_carts", {})), calls(("get_carts", {})))
     [r] = await say(deps, worker, ME, "loop forever")
     assert r.body == texts.STUCK
+
+
+async def test_backend_down_in_a_tool_keeps_the_conversation_usable(deps, worker):
+    setup(deps)
+    deps.backend.fail["GET /carts/open"] = BackendUnavailable("ConnectError")
+    deps.llm.then(calls(("get_carts", {})), text("Try again later."))
+    [r] = await say(deps, worker, ME, "cart?")
+    assert r.body == "Try again later."
+    assert tool_responses(deps) == [{"error": texts.ERRORS["server"]}]
 
 
 def test_free_tier_counter_stops_at_the_limit(deps):
