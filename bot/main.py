@@ -120,7 +120,11 @@ def create_app(
             if not new:
                 continue
             if queue:
-                queue.send(msg)
+                try:
+                    queue.send(msg)
+                except Exception:
+                    deps.store.forget_inbound(m.wa_message_id)  # let Meta's retry in
+                    raise
             else:
                 background.add_task(handle, deps, msg)
         receipts = [s for s in statuses if s.status in RECEIPTS]

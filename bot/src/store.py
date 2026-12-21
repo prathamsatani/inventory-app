@@ -95,6 +95,10 @@ class Store:
                 return False
             raise
 
+    def forget_inbound(self, wa_message_id: str) -> None:
+        """Undo save_inbound when the message could not be queued."""
+        self.table.delete_item(Key={"pk": f"INBOUND#{wa_message_id}"})
+
     def inbound(self, wa_message_id: str) -> dict | None:
         item = self.table.get_item(Key={"pk": f"INBOUND#{wa_message_id}"}).get("Item")
         return _plain(item) if item else None

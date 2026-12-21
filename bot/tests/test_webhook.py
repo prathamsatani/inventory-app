@@ -4,6 +4,7 @@ import boto3
 import httpx
 
 from main import create_app
+from src.queue import InboundQueue
 from src.whatsapp.webhook import (
     BUTTON,
     IGNORE,
@@ -263,3 +264,29 @@ async def test_with_a_queue_messages_go_to_sqs_fifo_grouped_by_phone(deps):
     assert out[0]["Attributes"]["MessageGroupId"] == ANN
     assert json.loads(out[0]["Body"])["wa_message_id"] == m["id"]
     assert deps.wa.sent == []  # the processor Lambda handles it, not the webhook
+
+
+async def test_a_message_that_failed_to_queue_is_queued_on_redelivery(
+    deps, monkeypatch
+):
+    sqs = boto3.client("sqs")
+    url = sqs.create_queue(QueueName="retry.fifo", Attributes={"FifoQueue": "true"})[
+        "QueueUrl"
+    ]
+    app = create_app(
+        make_settings(inbound_queue_url=url), wa=deps.wa, backend=deps.backend
+    )
+    real = InboundQueue.send
+
+    def fail_once(self, msg):
+        monkeypatch.setattr(InboundQueue, "send", real)
+        raise RuntimeError("SQS unavailable")
+
+    monkeypatch.setattr(InboundQueue, "send", fail_once)
+    m = message(ANN, body="hello")
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://bot") as c:
+        assert (await post_webhook(c, webhook([m]))).status_code == 500
+        assert (await post_webhook(c, webhook([m]))).status_code == 200
+    out = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10)["Messages"]
+    assert [json.loads(o["Body"])["wa_message_id"] for o in out] == [m["id"]]
