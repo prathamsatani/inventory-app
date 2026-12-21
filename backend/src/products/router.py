@@ -511,7 +511,8 @@ def import_products(
                     setattr(product, k, v)
             updated += 1
             pending += 1
-        if pending >= MAX_TRANSACTION - 4:  # leave room for the audit row
+        # Worst row: 4 writes + 3 notifications; leave room for it and the audit row.
+        if pending >= MAX_TRANSACTION - 10:
             db.commit()
             pending = 0
     summary = {"created": created, "updated": updated, "errors": errors}
