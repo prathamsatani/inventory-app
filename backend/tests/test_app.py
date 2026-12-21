@@ -16,6 +16,11 @@ def test_production_refuses_short_jwt_secret():
         load({"APP_ENV": "production", "JWT_SECRET": "short"})
 
 
+def test_lambda_refuses_to_start_outside_production():
+    with pytest.raises(RuntimeError, match="APP_ENV"):
+        load({"AWS_LAMBDA_FUNCTION_NAME": "api"})
+
+
 def test_development_has_working_defaults():
     s = load({})
     assert not s.is_prod

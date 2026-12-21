@@ -29,6 +29,8 @@ class Settings:
 
 def load(env=os.environ) -> Settings:
     app_env = env.get("APP_ENV", "development")
+    if env.get("AWS_LAMBDA_FUNCTION_NAME") and app_env != "production":
+        raise RuntimeError("APP_ENV must be production on AWS Lambda")
     if app_env == "production":
         missing = [k for k in ("JWT_SECRET",) if not env.get(k)]
         if missing:
