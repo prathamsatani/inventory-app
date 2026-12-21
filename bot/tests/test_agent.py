@@ -1,6 +1,9 @@
 """The agent (design 7.4-7.14): loop, confirmation gate, pseudonyms, pacing."""
 
+import pytest
+
 from src import texts
+from src.agent import llm
 from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.loop import PHOTO_PLACEHOLDER, whatsapp_format
 from src.backend import BackendUnavailable
@@ -288,6 +291,19 @@ async def test_backend_down_in_a_tool_keeps_the_conversation_usable(deps, worker
     [r] = await say(deps, worker, ME, "cart?")
     assert r.body == "Try again later."
     assert tool_responses(deps) == [{"error": texts.ERRORS["server"]}]
+
+
+async def test_busy_minute_is_unavailable_and_keeps_the_daily_quota(deps, monkeypatch):
+    monkeypatch.setattr(llm, "SLOT_WAIT_SECONDS", -1)
+    taken = []
+    monkeypatch.setattr(
+        deps.store, "take_quota", lambda key, *_: taken.append(key) or "#d#" in key
+    )
+    gemini = llm.Gemini.__new__(llm.Gemini)
+    gemini.settings, gemini.store = deps.settings, deps.store
+    with pytest.raises(LlmUnavailable):
+        await gemini._slot(deps.settings.llm_model)
+    assert not any("#d#" in k for k in taken)
 
 
 def test_free_tier_counter_stops_at_the_limit(deps):
