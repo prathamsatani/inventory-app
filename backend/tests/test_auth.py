@@ -108,6 +108,23 @@ def test_login_rate_limited_per_ip(api, member):
     assert _login(TestClient(app, client=("10.0.0.3", 1))).status_code == 200
 
 
+def test_overlapping_failed_logins_are_each_counted(api, member, monkeypatch):
+    # Each login starts while the one before is still checking its password.
+    statuses, real = [], security.verify_password
+
+    def verify(*args):
+        while len(statuses) < 9:
+            i = len(statuses)
+            statuses.append(None)
+            statuses[i] = _login(api, password="wrong-password").status_code
+        return real(*args)
+
+    monkeypatch.setattr(security, "verify_password", verify)
+    statuses.append(_login(api, password="wrong-password").status_code)
+    assert len(statuses) == 10 and statuses.count(401) == 5
+    assert statuses.count(429) == 5
+
+
 def test_logout_revokes_every_session_and_clears_cookie(api, member):
     _login(api)
     other = TestClient(app, client=("10.0.0.4", 1))

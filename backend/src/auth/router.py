@@ -1,10 +1,10 @@
 import logging
-import math
 import smtplib
-from datetime import datetime, timedelta
+from datetime import timedelta
 from email.message import EmailMessage
 
 import jwt
+from botocore.exceptions import ClientError
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -27,7 +27,7 @@ from src.auth.schemas import (
     ResetRequest,
 )
 from src.config import settings
-from src.db import Conflict, Model, Session, UniqueViolation, entity, now
+from src.db import APP_TABLE, Session, UniqueViolation, client, now
 from src.users.schemas import Me, me
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -58,59 +58,53 @@ def _no_console_access() -> HTTPException:
     )
 
 
-@entity
-class LoginFailures(Model):
-    """Failed logins per email or client IP in the current 15-minute window
-    (replaces counting auth.login_failed audit rows). TTL removes old windows."""
-
-    pk = "RATE#{}"
-    pk_field = "subject"
-    id: int = 0
-    subject: str  # "EMAIL#a@b.c" or "IP#1.2.3.4"
-    times: list[str]  # ISO timestamps of recent failures
-
-    def extra(self) -> dict:
-        return {"expires_at": int((now() + FAILED_LOGIN_WINDOW).timestamp())}
-
-
-def _subjects(email: str, ip: str | None) -> list[str]:
-    return [f"EMAIL#{email}"] + ([f"IP#{ip}"] if ip else [])
-
-
-def _recent(rec: LoginFailures | None) -> list:
-    cutoff = now() - FAILED_LOGIN_WINDOW
-    return [t for t in (rec.times if rec else []) if datetime.fromisoformat(t) > cutoff]
-
-
-def _check_rate_limit(db: Session, email: str, ip: str | None) -> None:
-    """NFR-SEC-5: 429 once 5 failures in 15 min match this email or client IP.
+def _reserve(*subjects: str) -> list[dict]:
+    """NFR-SEC-5: take one attempt per subject ("EMAIL#a@b.c", "IP#1.2.3.4") in the
+    current 15-minute window before any password is checked, with a conditional ADD so
+    concurrent requests are counted one by one. 429 once a subject has 5 this window;
+    give successful attempts back with _release. Returns the counter keys.
 
     The IP is request.client.host (see main.client_ip for how it is trusted).
     """
-    waits = []
-    for subject in _subjects(email, ip):
-        times = sorted(_recent(db.get(LoginFailures, 0, subject)), reverse=True)
-        if len(times) >= FAILED_LOGIN_LIMIT:
-            # When the 5th most recent failure ages out, the count drops below 5.
-            fifth = datetime.fromisoformat(times[FAILED_LOGIN_LIMIT - 1])
-            waits.append(fifth + FAILED_LOGIN_WINDOW - now())
-    if waits:
-        remaining = max(waits)
-        raise HTTPException(
-            429,
-            {"code": "rate_limited", "message": "Too many failed logins. Try later."},
-            headers={"Retry-After": str(max(1, math.ceil(remaining.total_seconds())))},
+    t = int(now().timestamp())
+    window = int(FAILED_LOGIN_WINDOW.total_seconds())
+    end = (t // window + 1) * window
+    keys = []
+    for subject in subjects:
+        key = {"pk": {"S": f"RATE#{subject}"}, "sk": {"S": str(t // window)}}
+        try:
+            client().update_item(
+                TableName=APP_TABLE,
+                Key=key,
+                UpdateExpression="ADD n :one SET expires_at = :exp",
+                ConditionExpression="attribute_not_exists(n) OR n < :lim",
+                ExpressionAttributeValues={
+                    ":one": {"N": "1"},
+                    ":lim": {"N": str(FAILED_LOGIN_LIMIT)},
+                    ":exp": {"N": str(end + window)},
+                },
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            _release(keys)
+            raise HTTPException(
+                429,
+                {"code": "rate_limited", "message": "Too many attempts. Try later."},
+                headers={"Retry-After": str(max(1, end - t))},
+            ) from None
+        keys.append(key)
+    return keys
+
+
+def _release(keys: list[dict]) -> None:
+    for key in keys:
+        client().update_item(
+            TableName=APP_TABLE,
+            Key=key,
+            UpdateExpression="ADD n :minus",
+            ExpressionAttributeValues={":minus": {"N": "-1"}},
         )
-
-
-def _record_failure(db: Session, email: str, ip: str | None) -> None:
-    for subject in _subjects(email, ip):
-        rec = db.get(LoginFailures, 0, subject)
-        times = _recent(rec)[-FAILED_LOGIN_LIMIT:] + [now().isoformat()]
-        if rec is None:
-            db.add(LoginFailures(subject=subject, times=times))
-        else:
-            rec.times = times
 
 
 @router.post("/login", response_model=Me)
@@ -120,7 +114,7 @@ def login(
     request.state.channel = "console"
     email = body.email.strip().lower()
     ip = request.client.host if request.client else None
-    _check_rate_limit(db, email, ip)
+    attempts = _reserve(f"EMAIL#{email}", *([f"IP#{ip}"] if ip else []))
     user = _user_by_email(db, email)
     ok, new_hash = security.verify_password(
         body.password, user.hashed_password if user else None
@@ -129,14 +123,11 @@ def login(
         audit.log(
             db, None, "auth.login_failed", after={"email": email}, request=request
         )
-        _record_failure(db, email, ip)
-        try:
-            db.commit()
-        except (Conflict, UniqueViolation):  # a parallel failure updated the counter
-            db.rollback()
+        db.commit()
         raise HTTPException(
             401, {"code": "invalid_credentials", "message": "Wrong email or password."}
         )
+    _release(attempts)  # only failed attempts count
     if not has_console_access(db, user):
         # Right password, wrong place: not a failed login (FR-AUTH-3).
         raise _no_console_access()
