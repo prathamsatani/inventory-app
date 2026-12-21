@@ -1,9 +1,12 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from itertools import count
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from src import config
 from src.carts.models import Cart, CartItem, CartStatus
 from src.products.models import Product, Vendor
 
@@ -112,6 +115,16 @@ def test_trends_monthly_buckets_and_date_range(client, admin, make_user, cart, p
         f"{URL}/trends", params={"from": "2026-10-01", "to": "2026-10-31"}
     )
     assert [i["bucket"] for i in ranged.json()["items"]] == ["2026-10"]
+
+
+def test_dates_and_months_use_the_household_time_zone(
+    client, admin, cart, product, monkeypatch
+):
+    tz = replace(config.settings, tz=ZoneInfo("America/New_York"))
+    monkeypatch.setattr(config, "settings", tz)
+    cart([(admin, product("A"), 1)], "2026-12-01 02:00")  # Nov 30, 9 pm in New York
+    r = client.get(f"{URL}/trends", params={"to": "2026-11-30"})
+    assert [i["bucket"] for i in r.json()["items"]] == ["2026-11"]
 
 
 def test_trends_per_cart(client, admin, cart, product):

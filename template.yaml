@@ -148,6 +148,7 @@ Resources:
           BOT_SERVICE_KEY: !Ref BotServiceKey
           ORIGIN_VERIFY: !Ref OriginVerify
           FRONTEND_URL: !If [HasPublicUrl, !Ref PublicUrl, "http://localhost:3000"]
+          HOUSEHOLD_TIMEZONE: !Ref HouseholdTimezone
       FunctionUrlConfig: {AuthType: NONE}  # guarded by ORIGIN_VERIFY in main.py
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref AppTable}

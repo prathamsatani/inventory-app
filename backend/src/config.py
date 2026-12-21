@@ -1,5 +1,7 @@
 import os
 from dataclasses import dataclass
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class Settings:
     channel_token_minutes: int
     console_url: str
     origin_verify: str | None
+    tz: ZoneInfo  # the household's; date filters and months use it
 
     @property
     def is_prod(self) -> bool:
@@ -53,7 +56,13 @@ def load(env=os.environ) -> Settings:
         # Set on AWS: the Function URL is public, so only requests carrying this
         # secret (added by CloudFront, or by the bot) are served.
         origin_verify=env.get("ORIGIN_VERIFY") or None,
+        tz=ZoneInfo(env.get("HOUSEHOLD_TIMEZONE") or "UTC"),
     )
 
 
 settings = load()
+
+
+def day_start(d: date) -> datetime:
+    """Midnight at the start of `d` in the household's time zone."""
+    return datetime.combine(d, time.min, settings.tz)

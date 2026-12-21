@@ -1,7 +1,7 @@
 import csv
 import hashlib
 import io
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import (
@@ -31,6 +31,7 @@ from src.carts.models import (
     TriageStatus,
 )
 from src.carts.service import err, get_cart, get_line, money, open_cart, require_run
+from src.config import day_start
 from src.db import Conflict, Session, UniqueViolation, next_id, now
 from src.notifications.service import notify
 from src.products import ownership as own
@@ -136,8 +137,8 @@ def list_carts(
     # per-cart totals on the cart item if this list ever gets slow.
     products, _ = service.catalog(db)
     users = {u.id: u for u in db.all(User)}
-    lo = datetime.combine(from_, time.min, UTC) if from_ else None
-    hi = datetime.combine(to + timedelta(days=1), time.min, UTC) if to else None
+    lo = day_start(from_) if from_ else None
+    hi = day_start(to + timedelta(days=1)) if to else None
     wanted = status_ or CartStatus.ordered  # FR-HIST-1
     rows = []
     for c in db.all(Cart):

@@ -14,7 +14,7 @@ serves OpenAPI at `/api/openapi.json`. If you change a shape, update this file.
   The WhatsApp bot uses Bearer **bot tokens** (claim `ch: "wa"`, 10 min, never renewed,
   refused as a cookie) issued by `POST /internal/identify`; audit rows record
   `channel: "bot"` for actions taken with them, `"console"` otherwise.
-- Timestamps: ISO 8601 UTC. Dates: `YYYY-MM-DD`. **Money: decimal strings** (`"12.50"`).
+- Timestamps: ISO 8601 UTC. Dates: `YYYY-MM-DD`, in the household's time zone (`HOUSEHOLD_TIMEZONE`, default UTC) for `from`/`to` filters and monthly buckets. **Money: decimal strings** (`"12.50"`).
   Analytics ratios (support/confidence/lift): JSON numbers.
 - Lists: `?limit=` (default 50, max 200) & `?offset=` → `{ "items": [...], "total": n }`.
 - `UserRef` = `{ "id": 1, "name": "Jane Doe" }`.
