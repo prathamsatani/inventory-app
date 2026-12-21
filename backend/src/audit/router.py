@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from src.audit.models import AuditLog
 from src.auth.dependencies import get_db, require
 from src.auth.models import User
+from src.config import day_start
 from src.db import Session, now
 from src.schemas import Page, UserRef, user_ref
 
@@ -25,10 +26,6 @@ class AuditEntry(BaseModel):
     created_at: datetime
 
 
-def _utc_midnight(d: date) -> datetime:
-    return datetime.combine(d, time(), tzinfo=UTC)
-
-
 @router.get(
     "/audit",
     response_model=Page[AuditEntry],
@@ -45,8 +42,8 @@ def list_audit(
     db: Session = Depends(get_db),
 ):
     users = {u.id: u for u in db.all(User)}
-    lo = _utc_midnight(from_) if from_ else None
-    hi = _utc_midnight(to + timedelta(days=1)) if to else None
+    lo = day_start(from_) if from_ else None
+    hi = day_start(to + timedelta(days=1)) if to else None
     rows = [
         a
         for month in _months(
@@ -83,6 +80,7 @@ def _months(start: datetime, end: datetime) -> list[str]:
     """Audit partitions ("YYYY-MM") from start to end inclusive. With no `from`,
     the first user's creation is the start of the log.
     ponytail: one Query per month; fine for years of household activity."""
+    start, end = start.astimezone(UTC), end.astimezone(UTC)  # partitions are UTC
     y, m, out = start.year, start.month, []
     while (y, m) <= (end.year, end.month):
         out.append(f"{y:04d}-{m:02d}")

@@ -174,6 +174,19 @@ def test_csv_import_creates_updates_and_reports_errors(client, db, make_user, as
     assert audits(db, "catalog.import")
 
 
+def test_csv_import_batches_stay_within_the_transaction_limit(
+    client, make_user, as_user
+):
+    # Superadmin imports leave new vendors unowned: 2 writes + 3 notifications each.
+    boss, *_ = [make_user("Superadmin") for _ in range(3)]
+    as_user(boss)
+    rows = ["Batch A,Batch Vendor A,1"]  # 7 writes
+    rows += [f"Item {n},Batch Vendor A,1" for n in range(44)]  # 2 each: 95
+    rows += ["Batch B,Batch Vendor B,1"]  # 7 more
+    r = _import(client, "name,vendor,price\n" + "\n".join(rows) + "\n")
+    assert r.status_code == 200 and r.json()["created"] == 46
+
+
 def test_csv_import_rejects_bad_header_and_needs_manage(client, make_user, as_user):
     as_user(make_user("Admin"))
     assert _import(client, "title,cost\nx,1\n").status_code == 422

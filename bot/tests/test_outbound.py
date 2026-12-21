@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from src import texts
+from src.backend import BackendUnavailable
 from src.outbound import OUTSIDE_WINDOW, Dispatcher, render
 from src.whatsapp import templates
 from src.whatsapp.client import WhatsAppError
@@ -83,6 +84,23 @@ async def test_inside_window_sends_and_reports_sent(deps):
     [sent] = deps.wa.sent
     assert (sent.phone, sent.body) == (ADMIN, "A new cart")
     assert deps.backend.results == [(7, "sent", sent.id, None)]
+
+
+async def test_backend_outage_on_a_result_does_not_stop_the_batch(deps, monkeypatch):
+    await _window(deps, ADMIN, hours_ago=1)
+    deps.backend.outbox += [
+        {**_item("cart.created"), "id": i, "claimed": False} for i in (1, 2)
+    ]
+    real = deps.backend.outbox_result
+
+    async def down_once(*args, **kw):
+        monkeypatch.setattr(deps.backend, "outbox_result", real)
+        raise BackendUnavailable("ReadTimeout")
+
+    monkeypatch.setattr(deps.backend, "outbox_result", down_once)
+    await Dispatcher(deps).drain()
+    assert len(deps.wa.sent) == 2
+    assert [r[:2] for r in deps.backend.results] == [(2, "sent")]
 
 
 async def test_outside_window_reports_failed_without_sending(deps):

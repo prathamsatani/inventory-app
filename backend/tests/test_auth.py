@@ -1,17 +1,20 @@
 """Session auth through the real current_user: cookies, revocation, renewal, rate limit."""
 
 import time
+from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.auth import router as auth_router
 from src.auth import security
 from src.config import settings
 from tests.helpers import audit_row, audit_rows
 
 PW = "correct-horse-battery"
+MEMBER_EMAIL = "member@example.org"
 
 
 @pytest.fixture
@@ -106,6 +109,43 @@ def test_login_rate_limited_per_ip(api, member):
         _login(api, email=f"guess{n}@example.org", password="wrong-password")
     assert _login(api).status_code == 429
     assert _login(TestClient(app, client=("10.0.0.3", 1))).status_code == 200
+
+
+def test_overlapping_failed_logins_are_each_counted(api, member, monkeypatch):
+    # Each login starts while the one before is still checking its password.
+    statuses, real = [], security.verify_password
+
+    def verify(*args):
+        while len(statuses) < 9:
+            i = len(statuses)
+            statuses.append(None)
+            statuses[i] = _login(api, password="wrong-password").status_code
+        return real(*args)
+
+    monkeypatch.setattr(security, "verify_password", verify)
+    statuses.append(_login(api, password="wrong-password").status_code)
+    assert len(statuses) == 10 and statuses.count(401) == 5
+    assert statuses.count(429) == 5
+
+
+def test_password_reset_emails_are_limited_per_email(api, member, monkeypatch):
+    sent = []
+    monkeypatch.setattr(auth_router, "_send_reset_email", lambda *a: sent.append(a))
+    for _ in range(6):
+        r = api.post(
+            "/api/v1/auth/password-reset/request", json={"email": MEMBER_EMAIL}
+        )
+        assert r.status_code == 202  # the same answer past the limit
+    assert len(sent) == 5
+
+
+def test_login_limit_spans_the_window_boundary(api, member, monkeypatch):
+    boundary = datetime(2026, 12, 20, 12, 15, tzinfo=UTC)
+    monkeypatch.setattr(auth_router, "now", lambda: boundary - timedelta(seconds=1))
+    for _ in range(5):
+        assert _login(api, password="wrong-password").status_code == 401
+    monkeypatch.setattr(auth_router, "now", lambda: boundary)
+    assert _login(api, password="wrong-password").status_code == 429
 
 
 def test_logout_revokes_every_session_and_clears_cookie(api, member):

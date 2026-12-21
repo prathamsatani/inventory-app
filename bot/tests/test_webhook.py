@@ -1,9 +1,12 @@
+import asyncio
 import json
 
 import boto3
 import httpx
 
+import main
 from main import create_app
+from src.queue import InboundQueue
 from src.whatsapp.webhook import (
     BUTTON,
     IGNORE,
@@ -226,6 +229,16 @@ async def test_delivery_receipts_are_forwarded(app_client, deps):
     ]
 
 
+async def test_slow_backend_does_not_hold_up_the_webhook(app_client, deps, monkeypatch):
+    async def hang(*_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(main, "RECEIPT_SECONDS", 0.01)
+    monkeypatch.setattr(deps.backend, "outbox_status", hang)
+    body = webhook(statuses=[{"id": "wamid.out.1", "status": "delivered"}])
+    assert (await post_webhook(app_client, body)).status_code == 200
+
+
 async def test_healthz(app_client):
     r = await app_client.get("/healthz")
     assert r.status_code == 200
@@ -263,3 +276,29 @@ async def test_with_a_queue_messages_go_to_sqs_fifo_grouped_by_phone(deps):
     assert out[0]["Attributes"]["MessageGroupId"] == ANN
     assert json.loads(out[0]["Body"])["wa_message_id"] == m["id"]
     assert deps.wa.sent == []  # the processor Lambda handles it, not the webhook
+
+
+async def test_a_message_that_failed_to_queue_is_queued_on_redelivery(
+    deps, monkeypatch
+):
+    sqs = boto3.client("sqs")
+    url = sqs.create_queue(QueueName="retry.fifo", Attributes={"FifoQueue": "true"})[
+        "QueueUrl"
+    ]
+    app = create_app(
+        make_settings(inbound_queue_url=url), wa=deps.wa, backend=deps.backend
+    )
+    real = InboundQueue.send
+
+    def fail_once(self, msg):
+        monkeypatch.setattr(InboundQueue, "send", real)
+        raise RuntimeError("SQS unavailable")
+
+    monkeypatch.setattr(InboundQueue, "send", fail_once)
+    m = message(ANN, body="hello")
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://bot") as c:
+        assert (await post_webhook(c, webhook([m]))).status_code == 500
+        assert (await post_webhook(c, webhook([m]))).status_code == 200
+    out = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10)["Messages"]
+    assert [json.loads(o["Body"])["wa_message_id"] for o in out] == [m["id"]]

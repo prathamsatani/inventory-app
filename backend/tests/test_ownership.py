@@ -248,3 +248,16 @@ def test_adding_unowned_product_refused_and_alerts_once_a_day(
         if n.entity_id == p.vendor_id and "asked" in n.data["why"]
     ]
     assert len(alerts) == 1
+
+
+def test_product_cannot_move_vendor_while_in_open_cart(client, db, make_user, as_user):
+    admin, other = make_user("Admin"), make_user("Admin")
+    cart_id = new_cart(client, as_user, admin)
+    p = product(db, v=vendor(db, owner_id=admin.id))
+    add(client, cart_id, p.id)
+    target = vendor(db, owner_id=other.id)
+    r = client.patch(f"{API}/products/{p.id}", json={"vendor_id": target.id})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "product_in_open_cart"
+    assert client.post(f"{API}/carts/{cart_id}/checkout").status_code == 200
+    r = client.patch(f"{API}/products/{p.id}", json={"vendor_id": target.id})
+    assert r.status_code == 200

@@ -24,7 +24,7 @@ from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.prompt import SYSTEM_PROMPT
 from src.agent.pseudonyms import Names
 from src.backend import ApiError, BackendUnavailable, Identity
-from src.whatsapp.client import MAX_BUTTONS, TITLE_MAX, Button, Row
+from src.whatsapp.client import MAX_BUTTONS, TITLE_MAX, Button, Row, WhatsAppError
 
 if TYPE_CHECKING:
     from src.inbound import Deps
@@ -200,6 +200,9 @@ class Run:
             await self.loop(doc, names)
         finally:
             doc["names"] = names.known
+            last = doc["contents"][-1] if doc["contents"] else {}
+            if any("function_call" in p for p in last.get("parts", [])):
+                doc["contents"].pop()  # never save a call without its response
             self.save(doc)
 
     async def loop(self, doc: dict, names: Names) -> None:
@@ -289,6 +292,10 @@ class Run:
                 return {"error": str(e)}
             except ApiError as e:
                 return {"error": T.explain(e, ctx.person)}
+            except BackendUnavailable:
+                if tool.kind == "write":  # listed as not added in the summary
+                    skipped.append(texts.ERRORS["server"])
+                return {"error": texts.ERRORS["server"]}
             except (TypeError, ValueError, KeyError):
                 log.exception("tool %s failed on its arguments", call.name)
                 return {"error": "Those details didn't work. Please check them."}
@@ -324,14 +331,18 @@ class Run:
                 not_added = "\n".join(f"- {x}" for x in skipped)
                 lines += "\n\n" + texts.NOT_ADDED.format(lines=not_added)
             body = texts.CONFIRM_MANY.format(lines=lines)
-        await self.deps.wa.send_buttons(
-            self.phone,
-            body,
-            [
-                Button(f"confirm:{action['id']}", texts.BTN_CONFIRM),
-                Button(f"cancel:{action['id']}", texts.BTN_CANCEL),
-            ],
-        )
+        try:
+            await self.deps.wa.send_buttons(
+                self.phone,
+                body,
+                [
+                    Button(f"confirm:{action['id']}", texts.BTN_CONFIRM),
+                    Button(f"cancel:{action['id']}", texts.BTN_CANCEL),
+                ],
+            )
+        except WhatsAppError:  # never confirmable without the summary being seen
+            self.deps.store.decide_action(self.phone, action["id"], "cancelled")
+            raise
 
     async def decide(self, action_id: str, confirm: bool) -> None:
         """A Confirm / Cancel tap or a yes / no word. The conditional update makes a

@@ -1,8 +1,13 @@
 """The agent (design 7.4-7.14): loop, confirmation gate, pseudonyms, pacing."""
 
+import pytest
+
 from src import texts
+from src.agent import llm
 from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.loop import PHOTO_PLACEHOLDER, whatsapp_format
+from src.backend import BackendUnavailable
+from src.whatsapp.client import WhatsAppError
 from tests.conftest import make_settings, receive, say, tap
 from tests.fakes import ADMIN_PERMS, calls, text
 
@@ -65,6 +70,37 @@ async def test_yes_word_confirms(deps, worker):
     [done] = await say(deps, worker, ME, "Yes!")
     assert done.body == "Done. Added 1 x Oat milk to Weekly groceries."
     assert len(deps.llm.requests) == 1  # the yes never went to the model
+
+
+async def test_yes_does_not_confirm_a_summary_that_failed_to_send(deps, worker):
+    _, oat = setup(deps)
+    deps.llm.then(calls(("add_item", {"product_id": oat, "quantity": 1})))
+    deps.wa.fail_next = WhatsAppError(500, "send failed")
+    await say(deps, worker, ME, "one oat milk")
+    await say(deps, worker, ME, "yes")
+    assert deps.backend.lines == []
+
+
+async def test_a_write_whose_check_hits_an_outage_is_listed_as_not_added(
+    deps, worker, monkeypatch
+):
+    _, oat = setup(deps)
+    eggs, real = deps.backend.product("Eggs"), deps.backend.call
+
+    async def down_on_second_product(method, path, **kw):
+        if path == f"/products/{eggs}":
+            raise BackendUnavailable("ReadTimeout")
+        return await real(method, path, **kw)
+
+    monkeypatch.setattr(deps.backend, "call", down_on_second_product)
+    deps.llm.then(
+        calls(
+            ("add_item", {"product_id": oat, "quantity": 1}),
+            ("add_item", {"product_id": eggs, "quantity": 1}),
+        )
+    )
+    [ask] = await say(deps, worker, ME, "oat milk and eggs")
+    assert texts.ERRORS["server"] in ask.body
 
 
 async def test_cancel_and_no_change(deps, worker):
@@ -278,6 +314,28 @@ async def test_too_many_model_calls(deps, worker):
     deps.llm.then(calls(("get_carts", {})), calls(("get_carts", {})))
     [r] = await say(deps, worker, ME, "loop forever")
     assert r.body == texts.STUCK
+
+
+async def test_backend_down_in_a_tool_keeps_the_conversation_usable(deps, worker):
+    setup(deps)
+    deps.backend.fail["GET /carts/open"] = BackendUnavailable("ConnectError")
+    deps.llm.then(calls(("get_carts", {})), text("Try again later."))
+    [r] = await say(deps, worker, ME, "cart?")
+    assert r.body == "Try again later."
+    assert tool_responses(deps) == [{"error": texts.ERRORS["server"]}]
+
+
+async def test_busy_minute_is_unavailable_and_keeps_the_daily_quota(deps, monkeypatch):
+    monkeypatch.setattr(llm, "SLOT_WAIT_SECONDS", -1)
+    taken = []
+    monkeypatch.setattr(
+        deps.store, "take_quota", lambda key, *_: taken.append(key) or "#d#" in key
+    )
+    gemini = llm.Gemini.__new__(llm.Gemini)
+    gemini.settings, gemini.store = deps.settings, deps.store
+    with pytest.raises(LlmUnavailable):
+        await gemini._slot(deps.settings.llm_model)
+    assert not any("#d#" in k for k in taken)
 
 
 def test_free_tier_counter_stops_at_the_limit(deps):

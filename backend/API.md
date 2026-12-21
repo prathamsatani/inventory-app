@@ -14,7 +14,7 @@ serves OpenAPI at `/api/openapi.json`. If you change a shape, update this file.
   The WhatsApp bot uses Bearer **bot tokens** (claim `ch: "wa"`, 10 min, never renewed,
   refused as a cookie) issued by `POST /internal/identify`; audit rows record
   `channel: "bot"` for actions taken with them, `"console"` otherwise.
-- Timestamps: ISO 8601 UTC. Dates: `YYYY-MM-DD`. **Money: decimal strings** (`"12.50"`).
+- Timestamps: ISO 8601 UTC. Dates: `YYYY-MM-DD`, in the household's time zone (`HOUSEHOLD_TIMEZONE`, default UTC) for `from`/`to` filters and monthly buckets. **Money: decimal strings** (`"12.50"`).
   Analytics ratios (support/confidence/lift): JSON numbers.
 - Lists: `?limit=` (default 50, max 200) & `?offset=` → `{ "items": [...], "total": n }`.
 - `UserRef` = `{ "id": 1, "name": "Jane Doe" }`.
@@ -51,11 +51,11 @@ not restricted.
 Members join on WhatsApp (see Internal); there is no web registration. The console is
 for users with an **Admin-level permission** (any permission General User lacks).
 ```
-POST /auth/login      {email, password} → 200 Me (+cookie) | 401 invalid_credentials | 429 rate_limited
+POST /auth/login      {email, password} → 200 Me (+cookie) | 401 invalid_credentials | 429 rate_limited (5 failed attempts per email or IP in the current and previous 15-min window)
                       | 403 no_console_access (right password, General-User-only; no cookie)
                       Needs status "active" and a password (bot-only members have none).
 POST /auth/logout     → 204 (revokes all of the user's sessions, clears cookie)
-POST /auth/password-reset/request {email} → 202 always. Dev (no SMTP_HOST): link logged to stdout.
+POST /auth/password-reset/request {email} → 202 always; at most 5 emails per address per 15 min, then none are sent. Dev (no SMTP_HOST): link logged to stdout.
 POST /auth/password-reset/confirm {token, password} → 204
 POST /auth/console-setup/link  Admin-level, any session (the bot calls it with a bot token)
                       → {url, expires_in_minutes: 30} | 403 no_console_access
@@ -107,7 +107,7 @@ GET   /audit?actor_id=&action=&entity_type=&from=&to=&limit&offset  audit:read
       → Page<{id, actor: UserRef|null, action, entity_type, entity_id, before, after, ip, created_at}>
 ```
 `UserAdmin` = Me minus `permissions`. `UserDetail` = Me + `overrides: [{permission, allow}]`.
-Users cannot change their own role/overrides/active state (403 cannot_modify_self). Changes
+Users cannot change their own role/overrides/active state (403 cannot_modify_self). Changing the email or phone_number of a user who holds rbac:manage also needs rbac:manage (403). Changes
 leaving no active user with rbac:manage → 409 last_superadmin.
 
 ## Catalog — owner: carts agent

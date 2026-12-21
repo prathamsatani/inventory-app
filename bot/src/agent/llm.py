@@ -26,7 +26,7 @@ BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"}
 
 
 class QuotaExhausted(Exception):
-    """No free-tier request left for this model (per day, or per minute for too long)."""
+    """No free-tier request left for this model today."""
 
 
 class LlmUnavailable(Exception):
@@ -81,19 +81,18 @@ class Gemini:
 
     async def _slot(self, model: str) -> bool:
         """Wait for a free-tier request slot: a token bucket in DynamoDB, shared by
-        every Lambda, so requests wait instead of being rejected by Google."""
+        every Lambda, so requests wait instead of being rejected by Google. The minute
+        slot comes first, so a busy minute never uses up a daily one."""
         rpm, rpd = self._limits(model)
-        day = datetime.now(PACIFIC).date().isoformat()
-        if not self.store.take_quota(f"{model}#d#{day}", rpd, ttl=2 * 86400):
-            return False
         deadline = time.monotonic() + SLOT_WAIT_SECONDS
-        while True:
-            minute = int(time.time() // 60)
-            if self.store.take_quota(f"{model}#m#{minute}", rpm, ttl=180):
-                return True
+        while not self.store.take_quota(
+            f"{model}#m#{int(time.time() // 60)}", rpm, 180
+        ):
             if time.monotonic() > deadline:
-                return False
+                raise LlmUnavailable("busy")  # "try again": keeps history and model
             await asyncio.sleep(60.2 - time.time() % 60)
+        day = datetime.now(PACIFIC).date().isoformat()
+        return self.store.take_quota(f"{model}#d#{day}", rpd, ttl=2 * 86400)
 
     async def generate(
         self, model: str, system: str, contents: list[dict], tools: list[dict]

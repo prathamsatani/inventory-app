@@ -18,6 +18,7 @@ from src.audit.service import log
 from src.auth.dependencies import current_user, get_db, require
 from src.auth.models import User
 from src.auth.permissions import has_permission
+from src.carts.models import CartItem
 from src.db import MAX_TRANSACTION, Session, UniqueViolation
 from src.products import ownership as own
 from src.products.models import Product, Vendor
@@ -401,6 +402,19 @@ def patch_product(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             {"code": "vendor_inactive", "message": "That vendor is inactive."},
         )
+    if vendor.id != product.vendor_id:  # FR-OWN-9, as in own.set_owner
+        old = _get_vendor(db, product.vendor_id)
+        cart = own.open_cart_of(db, old.owner_id) if old.owner_id else None
+        if cart and any(i.product_id == product.id for i in db.all(CartItem, cart.id)):
+            raise own.err(
+                409,
+                "product_in_open_cart",
+                f"{product.name} is in an open cart; move it once that cart is "
+                "checked out.",
+            )
+        db.lock(old)  # an add routed by the old vendor fails, retries, re-routes
+        if cart:
+            db.lock(cart)  # an add committing first makes this commit fail
     for k, v in changes.items():
         setattr(product, k, v)
     if _product_taken(db, product):
@@ -497,7 +511,8 @@ def import_products(
                     setattr(product, k, v)
             updated += 1
             pending += 1
-        if pending >= MAX_TRANSACTION - 4:  # leave room for the audit row
+        # Worst row: 4 writes + 3 notifications; leave room for it and the audit row.
+        if pending >= MAX_TRANSACTION - 10:
             db.commit()
             pending = 0
     summary = {"created": created, "updated": updated, "errors": errors}

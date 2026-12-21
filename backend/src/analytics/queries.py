@@ -9,12 +9,14 @@ dates, UTC).
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import permutations
 
+from src import config
 from src.auth.models import User
 from src.carts.models import Cart, CartItem, CartStatus, ItemStatus
+from src.config import day_start
 from src.db import Session
 
 
@@ -35,8 +37,8 @@ class Line:
 def _lines(
     db: Session, d_from: date | None, d_to: date | None, owner_id: int | None = None
 ) -> list[Line]:
-    lo = datetime.combine(d_from, time.min, UTC) if d_from else None
-    hi = datetime.combine(d_to + timedelta(days=1), time.min, UTC) if d_to else None
+    lo = day_start(d_from) if d_from else None
+    hi = day_start(d_to + timedelta(days=1)) if d_to else None
     out = []
     for c in db.all(Cart):
         if c.status != CartStatus.ordered:
@@ -76,13 +78,14 @@ def trends(db, d_from, d_to, bucket: str, *, owner_id=None):
     groups: dict[str, list[Line]] = defaultdict(list)
     labels = {}
     for line in sorted(_lines(db, d_from, d_to, owner_id), key=lambda x: x.ordered_at):
+        local = line.ordered_at.astimezone(config.settings.tz)
         if bucket == "month":
-            key = line.ordered_at.strftime("%Y-%m")
-            label = line.ordered_at.strftime("%b %Y")
+            key = local.strftime("%Y-%m")
+            label = local.strftime("%b %Y")
         else:
             key = str(line.cart_id)
             name = line.title or f"Cart #{line.cart_id}"
-            label = f"{name} ({line.ordered_at.strftime('%Y-%m-%d')})"
+            label = f"{name} ({local.strftime('%Y-%m-%d')})"
         groups[key].append(line)
         labels.setdefault(key, label)
     return [
