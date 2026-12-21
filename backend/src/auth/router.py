@@ -182,8 +182,11 @@ def reset_request(
     body: ResetRequest, tasks: BackgroundTasks, db: Session = Depends(get_db)
 ):
     # Same response whether or not the account exists (no enumeration); the email is
-    # sent after the response so timing doesn't leak it either.
-    user = _user_by_email(db, body.email.strip())
+    # sent after the response so timing doesn't leak it either. The limit counts
+    # requests per email, existing or not.
+    email = body.email.strip().lower()
+    _reserve(f"RESET#{email}")
+    user = _user_by_email(db, email)
     if user and user.is_active and user.hashed_password:
         link = (
             f"{settings.frontend_url}/reset-password?token={security.reset_token(user)}"

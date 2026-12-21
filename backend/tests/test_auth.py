@@ -125,6 +125,14 @@ def test_overlapping_failed_logins_are_each_counted(api, member, monkeypatch):
     assert statuses.count(429) == 5
 
 
+def test_password_reset_requests_are_limited_per_email(api, member):
+    def ask(email="member@example.org"):
+        return api.post("/api/v1/auth/password-reset/request", json={"email": email})
+
+    assert [ask().status_code for _ in range(6)] == [202] * 5 + [429]
+    assert ask("nobody@example.org").status_code == 202
+
+
 def test_logout_revokes_every_session_and_clears_cookie(api, member):
     _login(api)
     other = TestClient(app, client=("10.0.0.4", 1))

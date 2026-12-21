@@ -55,7 +55,7 @@ POST /auth/login      {email, password} → 200 Me (+cookie) | 401 invalid_crede
                       | 403 no_console_access (right password, General-User-only; no cookie)
                       Needs status "active" and a password (bot-only members have none).
 POST /auth/logout     → 204 (revokes all of the user's sessions, clears cookie)
-POST /auth/password-reset/request {email} → 202 always. Dev (no SMTP_HOST): link logged to stdout.
+POST /auth/password-reset/request {email} → 202 whether or not the account exists | 429 rate_limited (5 per email per 15 min). Dev (no SMTP_HOST): link logged to stdout.
 POST /auth/password-reset/confirm {token, password} → 204
 POST /auth/console-setup/link  Admin-level, any session (the bot calls it with a bot token)
                       → {url, expires_in_minutes: 30} | 403 no_console_access
