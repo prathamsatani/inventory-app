@@ -129,7 +129,8 @@ def create_app(
                 background.add_task(handle, deps, msg)
         receipts = [s for s in statuses if s.status in RECEIPTS]
         if receipts:
-            background.add_task(_forward_receipts, deps.backend, receipts)
+            # Inline: a background task may never run once Lambda has answered.
+            await _forward_receipts(deps.backend, receipts)
         return JSONResponse({"ok": True})
 
     @app.get("/healthz")
