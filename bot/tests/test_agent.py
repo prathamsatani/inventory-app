@@ -7,6 +7,7 @@ from src.agent import llm
 from src.agent.llm import LlmUnavailable, QuotaExhausted, Reply
 from src.agent.loop import PHOTO_PLACEHOLDER, whatsapp_format
 from src.backend import BackendUnavailable
+from src.whatsapp.client import WhatsAppError
 from tests.conftest import make_settings, receive, say, tap
 from tests.fakes import ADMIN_PERMS, calls, text
 
@@ -69,6 +70,15 @@ async def test_yes_word_confirms(deps, worker):
     [done] = await say(deps, worker, ME, "Yes!")
     assert done.body == "Done. Added 1 x Oat milk to Weekly groceries."
     assert len(deps.llm.requests) == 1  # the yes never went to the model
+
+
+async def test_yes_does_not_confirm_a_summary_that_failed_to_send(deps, worker):
+    _, oat = setup(deps)
+    deps.llm.then(calls(("add_item", {"product_id": oat, "quantity": 1})))
+    deps.wa.fail_next = WhatsAppError(500, "send failed")
+    await say(deps, worker, ME, "one oat milk")
+    await say(deps, worker, ME, "yes")
+    assert deps.backend.lines == []
 
 
 async def test_cancel_and_no_change(deps, worker):
