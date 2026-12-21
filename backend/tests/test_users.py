@@ -147,6 +147,15 @@ def test_admin_can_edit_user_but_not_to_taken_email(api, make_user, as_user):
     assert r.json()["error"]["code"] == "email_taken"
 
 
+def test_contact_details_of_a_superadmin_need_rbac_manage(api, make_user, as_user):
+    as_user(make_user("Admin", overrides={"user:manage": True}))
+    boss = make_user("Superadmin")
+    r = api.patch(f"/api/v1/users/{boss.id}", json={"phone_number": "+15550009999"})
+    assert r.status_code == 403
+    r = api.patch(f"/api/v1/users/{boss.id}", json={"region": "North"})
+    assert r.status_code == 200
+
+
 def test_deactivate_revokes_sessions_and_blocks_login(api, make_user, as_user):
     target = make_user(
         email="leaver@example.org", hashed_password=security.hash_password(PW)

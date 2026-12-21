@@ -379,6 +379,13 @@ def update_user(
     db: Session = Depends(get_db),
 ):
     user = _get_user(db, user_id)
+    if (
+        {"email", "phone_number"} & body.model_fields_set
+        and has_permission(user, "rbac:manage")
+        and not has_permission(actor, "rbac:manage")
+    ):
+        # Their contact details are how their account is recovered.
+        raise HTTPException(403, "Missing permission: rbac:manage")
     _update_profile(db, actor, user, body, request)
     db.commit()
     return detail(user)

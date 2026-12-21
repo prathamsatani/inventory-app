@@ -107,7 +107,7 @@ GET   /audit?actor_id=&action=&entity_type=&from=&to=&limit&offset  audit:read
       → Page<{id, actor: UserRef|null, action, entity_type, entity_id, before, after, ip, created_at}>
 ```
 `UserAdmin` = Me minus `permissions`. `UserDetail` = Me + `overrides: [{permission, allow}]`.
-Users cannot change their own role/overrides/active state (403 cannot_modify_self). Changes
+Users cannot change their own role/overrides/active state (403 cannot_modify_self). Changing the email or phone_number of a user who holds rbac:manage also needs rbac:manage (403). Changes
 leaving no active user with rbac:manage → 409 last_superadmin.
 
 ## Catalog — owner: carts agent
