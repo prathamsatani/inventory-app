@@ -293,6 +293,8 @@ class Run:
             except ApiError as e:
                 return {"error": T.explain(e, ctx.person)}
             except BackendUnavailable:
+                if tool.kind == "write":  # listed as not added in the summary
+                    skipped.append(texts.ERRORS["server"])
                 return {"error": texts.ERRORS["server"]}
             except (TypeError, ValueError, KeyError):
                 log.exception("tool %s failed on its arguments", call.name)

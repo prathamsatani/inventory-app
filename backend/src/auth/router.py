@@ -61,38 +61,51 @@ def _no_console_access() -> HTTPException:
 def _reserve(*subjects: str) -> list[dict]:
     """NFR-SEC-5: take one attempt per subject ("EMAIL#a@b.c", "IP#1.2.3.4") in the
     current 15-minute window before any password is checked, with a conditional ADD so
-    concurrent requests are counted one by one. 429 once a subject has 5 this window;
-    give successful attempts back with _release. Returns the counter keys.
+    concurrent requests are counted one by one. 429 once a subject has 5 in this window
+    and the one before it together (a two-bucket sliding window); give successful
+    attempts back with _release. Returns the counter keys.
 
     The IP is request.client.host (see main.client_ip for how it is trusted).
     """
     t = int(now().timestamp())
     window = int(FAILED_LOGIN_WINDOW.total_seconds())
     end = (t // window + 1) * window
+    limited = HTTPException(
+        429,
+        {"code": "rate_limited", "message": "Too many attempts. Try later."},
+        headers={"Retry-After": str(max(1, end - t))},
+    )
     keys = []
     for subject in subjects:
-        key = {"pk": {"S": f"RATE#{subject}"}, "sk": {"S": str(t // window)}}
-        try:
-            client().update_item(
-                TableName=APP_TABLE,
-                Key=key,
-                UpdateExpression="ADD n :one SET expires_at = :exp",
-                ConditionExpression="attribute_not_exists(n) OR n < :lim",
-                ExpressionAttributeValues={
-                    ":one": {"N": "1"},
-                    ":lim": {"N": str(FAILED_LOGIN_LIMIT)},
-                    ":exp": {"N": str(end + window)},
-                },
-            )
-        except ClientError as e:
-            if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                raise
+        pk = {"S": f"RATE#{subject}"}
+        prev = client().get_item(
+            TableName=APP_TABLE,
+            Key={"pk": pk, "sk": {"S": str(t // window - 1)}},
+            ConsistentRead=True,
+        )
+        left = FAILED_LOGIN_LIMIT - int(prev.get("Item", {}).get("n", {"N": "0"})["N"])
+        key = {"pk": pk, "sk": {"S": str(t // window)}}
+        ok = left > 0
+        if ok:
+            try:
+                client().update_item(
+                    TableName=APP_TABLE,
+                    Key=key,
+                    UpdateExpression="ADD n :one SET expires_at = :exp",
+                    ConditionExpression="attribute_not_exists(n) OR n < :lim",
+                    ExpressionAttributeValues={
+                        ":one": {"N": "1"},
+                        ":lim": {"N": str(left)},
+                        ":exp": {"N": str(end + window)},  # still the previous then
+                    },
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+                ok = False
+        if not ok:
             _release(keys)
-            raise HTTPException(
-                429,
-                {"code": "rate_limited", "message": "Too many attempts. Try later."},
-                headers={"Retry-After": str(max(1, end - t))},
-            ) from None
+            raise limited
         keys.append(key)
     return keys
 
@@ -182,10 +195,13 @@ def reset_request(
     body: ResetRequest, tasks: BackgroundTasks, db: Session = Depends(get_db)
 ):
     # Same response whether or not the account exists (no enumeration); the email is
-    # sent after the response so timing doesn't leak it either. The limit counts
-    # requests per email, existing or not.
+    # sent after the response so timing doesn't leak it either. Past the limit per
+    # email (existing or not) nothing is sent, with the same answer.
     email = body.email.strip().lower()
-    _reserve(f"RESET#{email}")
+    try:
+        _reserve(f"RESET#{email}")
+    except HTTPException:
+        return {"status": "accepted"}
     user = _user_by_email(db, email)
     if user and user.is_active and user.hashed_password:
         link = (

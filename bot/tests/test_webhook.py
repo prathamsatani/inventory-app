@@ -1,8 +1,10 @@
+import asyncio
 import json
 
 import boto3
 import httpx
 
+import main
 from main import create_app
 from src.queue import InboundQueue
 from src.whatsapp.webhook import (
@@ -225,6 +227,16 @@ async def test_delivery_receipts_are_forwarded(app_client, deps):
         ("wamid.out.1", "delivered"),
         ("wamid.out.3", "read"),
     ]
+
+
+async def test_slow_backend_does_not_hold_up_the_webhook(app_client, deps, monkeypatch):
+    async def hang(*_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(main, "RECEIPT_SECONDS", 0.01)
+    monkeypatch.setattr(deps.backend, "outbox_status", hang)
+    body = webhook(statuses=[{"id": "wamid.out.1", "status": "delivered"}])
+    assert (await post_webhook(app_client, body)).status_code == 200
 
 
 async def test_healthz(app_client):

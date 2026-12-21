@@ -81,6 +81,28 @@ async def test_yes_does_not_confirm_a_summary_that_failed_to_send(deps, worker):
     assert deps.backend.lines == []
 
 
+async def test_a_write_whose_check_hits_an_outage_is_listed_as_not_added(
+    deps, worker, monkeypatch
+):
+    _, oat = setup(deps)
+    eggs, real = deps.backend.product("Eggs"), deps.backend.call
+
+    async def down_on_second_product(method, path, **kw):
+        if path == f"/products/{eggs}":
+            raise BackendUnavailable("ReadTimeout")
+        return await real(method, path, **kw)
+
+    monkeypatch.setattr(deps.backend, "call", down_on_second_product)
+    deps.llm.then(
+        calls(
+            ("add_item", {"product_id": oat, "quantity": 1}),
+            ("add_item", {"product_id": eggs, "quantity": 1}),
+        )
+    )
+    [ask] = await say(deps, worker, ME, "oat milk and eggs")
+    assert texts.ERRORS["server"] in ask.body
+
+
 async def test_cancel_and_no_change(deps, worker):
     _, oat = setup(deps)
     deps.llm.then(calls(("add_item", {"product_id": oat, "quantity": 1})))

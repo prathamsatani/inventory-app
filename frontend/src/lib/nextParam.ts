@@ -2,7 +2,9 @@
 export const safeNext = (n: string | null) => {
   try {
     const u = new URL(n ?? "/", "http://x");
-    return u.origin === "http://x" ? u.pathname + u.search + u.hash : "/";
+    const p = u.pathname + u.search + u.hash;
+    // A path that starts with // (after dot segments are removed) names another host.
+    return u.origin === "http://x" && !p.startsWith("//") ? p : "/";
   } catch {
     return "/";
   }

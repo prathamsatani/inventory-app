@@ -30,6 +30,7 @@ log = logging.getLogger("bot")
 
 MAX_BODY = 1_000_000  # webhook payloads are a few KB; media comes by id
 RECEIPTS = ("delivered", "read", "failed")
+RECEIPT_SECONDS = 5  # well under the webhook Lambda's 10 s timeout
 
 
 def _sent_at(message: dict) -> int | None:
@@ -145,11 +146,18 @@ def create_app(
 
 
 async def _forward_receipts(backend: Backend, receipts: list[StatusUpdate]) -> None:
-    for s in receipts:
+    async def one(s: StatusUpdate) -> None:
         try:
             await backend.outbox_status(s.wa_message_id, s.status)
         except (ApiError, BackendUnavailable) as e:
             log.warning("delivery receipt not recorded: %s", e)
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(one(s) for s in receipts)), RECEIPT_SECONDS
+        )
+    except TimeoutError:
+        log.warning("delivery receipts not recorded: backend too slow")
 
 
 def _configure_logging() -> None:
