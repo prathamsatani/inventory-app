@@ -251,6 +251,7 @@ Resources:
       CodeUri: .build/bot/
       Runtime: python3.12
       Handler: src.lambdas.dispatch
+      Timeout: 90  # below the 2-minute outbox lease
       Environment:
         Variables:
           APP_ENV: production

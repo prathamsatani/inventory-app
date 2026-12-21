@@ -121,9 +121,10 @@ class Dispatcher:
     async def _report(self, notification_id: int, status: str, **kw) -> None:
         try:
             await self.deps.backend.outbox_result(notification_id, status, **kw)
-        except ApiError as e:
+        except (ApiError, BackendUnavailable) as e:
             # 409 not_sending: the lease ran out and the row was re-claimed. Rare;
-            # at worst the member gets the message twice.
+            # at worst the member gets the message twice. A backend outage must
+            # not stop the rest of the batch either.
             log.warning(
                 "outbox result %s for %s rejected: %s", status, notification_id, e
             )
